@@ -1,7 +1,19 @@
 import os
+import selectors
+import shutil
+import signal
 import subprocess
+import tempfile
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import (
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    WebAppInfo,
+    MenuButtonCommands,
+)
+import threading
 import google.generativeai as genai
 import html
 import re
@@ -26,7 +38,9 @@ except Exception:
 from markdown import split_text_safely, md_to_html
 from search import parse_search_query, run_grep_search, run_archive_search, format_search_results
 import web_search
+import browser_client
 import task  # МОДУЛЬ ПЛАНИРОВЩИКА ЗАДАЧ
+import panel_server
 
 # Загружаем ключи
 TG_TOKEN = os.getenv("TG_TOKEN")
@@ -45,6 +59,8 @@ if not ADMIN_IDS:
     print("ВНИМАНИЕ: Не задано ни одного ADMIN_ID! Бот никого не пустит.")
 
 bot = telebot.TeleBot(TG_TOKEN)
+telebot.apihelper.RETRY_ON_ERROR = True
+telebot.apihelper.SESSION_TIME_TO_LIVE = 45
 
 genai.configure(api_key=API_KEY_1)
 CURRENT_KEY_NUM = 1
@@ -53,6 +69,9 @@ AVAILABLE_MODELS = []
 PRIORITY_MODELS_CACHE = []
 OTHER_MODELS_CACHE = []
 CURRENT_MODEL = None
+DEFAULT_MODEL = "models/gemini-3.5-flash-lite"
+DEFAULT_ROLE = "admin"
+DEFAULT_MODE = "auto"
 chat_agent = None
 model_advisor = None
 CURRENT_CHAT_ID = None
@@ -79,6 +98,14 @@ ABORT_FLAGS = {}
 # Antigravity state
 ANTIGRAVITY_ENVIRONMENTS = {}
 ANTIGRAVITY_INTERACTIONS = {}
+
+# Local agy / OpenCode CLI selection state
+AGY_CONFIG_FILE = "/app/downloads/temp/agy_config.json"
+AGY_SETTINGS = {}
+AGY_CATALOG_CACHE = {"providers": [], "fetched_at": 0}
+AGY_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+LOCAL_AGY_SESSIONS = {}
+ACTIVE_LOCAL_AGY_PROCS = {}
 
 # Защита от бесконечного переключения ключей при 429
 API_KEY_COOLDOWN = {
@@ -268,6 +295,61 @@ load_models_config()
 load_limits_state()
 
 
+def load_agy_settings():
+    global AGY_SETTINGS
+    os.makedirs(os.path.dirname(AGY_CONFIG_FILE), exist_ok=True)
+    if os.path.exists(AGY_CONFIG_FILE):
+        try:
+            with open(AGY_CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    AGY_SETTINGS = data
+        except Exception as e:
+            print(f"Ошибка загрузки настроек agy: {e}")
+
+
+def save_agy_settings():
+    os.makedirs(os.path.dirname(AGY_CONFIG_FILE), exist_ok=True)
+    try:
+        with open(AGY_CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(AGY_SETTINGS, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Ошибка сохранения настроек agy: {e}")
+
+
+def get_agy_config(chat_id=None):
+    key = str(chat_id) if chat_id is not None else "default"
+    cfg = AGY_SETTINGS.get(key) or AGY_SETTINGS.get("default")
+    if isinstance(cfg, dict) and cfg.get("model"):
+        return cfg
+
+    env_model = os.getenv("AGY_MODEL", "").strip()
+    env_effort = os.getenv("AGY_EFFORT", "").strip()
+    if env_model:
+        backend = "opencode" if "/" in env_model else "agy"
+        return {
+            "backend": backend,
+            "provider": env_model.split("/", 1)[0] if backend == "opencode" else "Antigravity (agy)",
+            "model": env_model,
+            "variant_id": env_model,
+            "label": env_model,
+            "effort": env_effort,
+        }
+
+    default_effort = env_effort or "medium"
+    return {
+        "backend": "agy",
+        "provider": "🪐 Antigravity (agy)",
+        "model": "gemini-4-hydrogen",
+        "variant_id": f"gemini-4-hydrogen-{default_effort}" if default_effort != "default" else "gemini-4-hydrogen",
+        "label": "Gemini Hydrogen",
+        "effort": default_effort,
+    }
+
+
+load_agy_settings()
+
+
 def log_admin_action(user_id, action):
     print(f"[ADMIN {user_id}] {action}")
 
@@ -286,8 +368,55 @@ def get_clean_model_name(model_name=None):
     return (model_name or "").replace("models/", "").strip()
 
 
+LOCAL_AGY_MODEL_ID = "local/agy"
+
+
 def is_antigravity_model_name(model_name):
     return "antigravity" in get_clean_model_name(model_name).lower()
+
+
+def is_local_agy_model_name(model_name):
+    return get_clean_model_name(model_name).lower() == LOCAL_AGY_MODEL_ID
+
+
+def format_local_agy_short_label(chat_id=None):
+    cfg = get_agy_config(chat_id)
+    lbl = cfg.get("label") or cfg.get("model") or "Gemini Hydrogen"
+    effort = (cfg.get("effort") or "").strip()
+    if effort and effort != "default":
+        return f"{lbl} • {effort}"
+    return lbl
+
+
+def format_local_agy_button_label(chat_id=None):
+    return f"🪐 agy: {format_local_agy_short_label(chat_id)}"
+
+
+def _run_local_agy_oneshot(chat_id, prompt_text, timeout_sec=180):
+    cfg = get_agy_config(chat_id)
+    cmd, err_msg = _build_local_agy_cmd(cfg, prompt_text, stream_json=False, session_id=None)
+    if err_msg:
+        raise Exception(err_msg)
+
+    workdir = os.getenv("AGY_WORKDIR", "/root")
+    if not os.path.isdir(workdir):
+        workdir = os.getcwd()
+
+    proc = subprocess.run(
+        cmd,
+        cwd=workdir,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+    out = _strip_ansi(proc.stdout or "").strip()
+    if proc.returncode != 0 and not out:
+        err = _strip_ansi(proc.stderr or "").strip()
+        raise Exception(f"agy exited with code {proc.returncode}: {err or 'пустой вывод'}")
+    if not out:
+        raise Exception("Локальный агент вернул пустой ответ.")
+    return out
 
 
 def get_antigravity_prompt():
@@ -789,7 +918,7 @@ def handle_api_error(e, chat_id, message_id, clean_model_name):
             chat_id,
             message_id,
             f"⚠️ <b>Лимиты API исчерпаны!</b>\n\n{html.escape(error_text)}\nСмените модель.",
-            reply_markup=get_models_keyboard()
+            reply_markup=get_models_keyboard(chat_id=chat_id)
         )
 
     elif "Сбой синхронизации API" in error_text or "function response turn comes immediately after" in error_text:
@@ -956,6 +1085,906 @@ def execute_bash(command: str) -> str:
         return f"Ошибка: {str(e)}"
 
 
+def _stop_process_group(proc):
+    """Останавливает группу процессов сначала SIGTERM, при необходимости SIGKILL."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _get_agy_bin():
+    return os.getenv("AGY_BIN") or shutil.which("agy") or "/root/.local/bin/agy"
+
+
+def _get_opencode_bin():
+    return os.getenv("OPENCODE_BIN") or shutil.which("opencode") or "/root/.opencode/bin/opencode"
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]|\r', '', text or '')
+
+
+def _sort_efforts(efforts):
+    order_map = {e: i for i, e in enumerate(AGY_EFFORT_ORDER)}
+    return sorted(set(efforts), key=lambda x: (order_map.get(x, 99), x))
+
+
+def _fetch_agy_cli_models():
+    agy_bin = _get_agy_bin()
+    if not os.path.exists(agy_bin):
+        return []
+
+    try:
+        res = subprocess.run(
+            [agy_bin, "models"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        return []
+
+    clean_out = _strip_ansi(res.stdout)
+    grouped = {}
+    order = []
+
+    for raw_line in clean_out.splitlines():
+        line = raw_line.strip()
+        if not line or "Fetching available models" in line:
+            continue
+        m = re.match(r'^([a-zA-Z0-9._:/-]+)\s+(.+)$', line)
+        if not m:
+            continue
+        model_id, label = m.group(1).strip(), m.group(2).strip()
+
+        em = re.match(r'^(.+)-(none|minimal|low|medium|high|xhigh|max)$', model_id)
+        if em:
+            base_id = em.group(1)
+            effort = em.group(2)
+            base_label = re.sub(r'\s*\((?:None|Minimal|Low|Medium|High|XHigh|Extra|Max)\)\s*$', '', label, flags=re.IGNORECASE).strip() or base_id
+            if base_id not in grouped:
+                grouped[base_id] = {
+                    "id": base_id,
+                    "label": base_label,
+                    "efforts": [],
+                    "variant_ids": {},
+                }
+                order.append(base_id)
+            if effort not in grouped[base_id]["efforts"]:
+                grouped[base_id]["efforts"].append(effort)
+            grouped[base_id]["variant_ids"][effort] = model_id
+        else:
+            if model_id not in grouped:
+                grouped[model_id] = {
+                    "id": model_id,
+                    "label": label,
+                    "efforts": None,
+                    "variant_ids": {},
+                }
+                order.append(model_id)
+
+    models = []
+    for mid in order:
+        entry = grouped[mid]
+        if entry["efforts"]:
+            entry["efforts"] = _sort_efforts(entry["efforts"])
+        models.append(entry)
+    return models
+
+
+def _load_opencode_variants_map():
+    variants_map = {}
+
+    opencode_bin = _get_opencode_bin()
+    if os.path.exists(opencode_bin):
+        try:
+            res = subprocess.run(
+                [opencode_bin, "api", "model.list"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0 and res.stdout:
+                payload = json.loads(res.stdout)
+                for m in payload.get("data") or []:
+                    if not isinstance(m, dict):
+                        continue
+                    pid = m.get("providerID")
+                    mid = m.get("modelID") or m.get("id")
+                    if pid and mid:
+                        v_ids = [
+                            v["id"] for v in (m.get("variants") or [])
+                            if isinstance(v, dict) and v.get("id")
+                        ]
+                        variants_map[f"{pid}/{mid}"] = v_ids
+        except Exception:
+            pass
+
+    cfg_path = os.path.expanduser("~/.config/opencode/opencode.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            providers = data.get("providers") or data.get("provider") or {}
+            if isinstance(providers, dict):
+                for pname, pinfo in providers.items():
+                    p_models = pinfo.get("models", {}) if isinstance(pinfo, dict) else {}
+                    if isinstance(p_models, dict):
+                        for mid, minfo in p_models.items():
+                            full_id = f"{pname}/{mid}"
+                            if full_id not in variants_map and isinstance(minfo, dict) and isinstance(minfo.get("variants"), dict):
+                                variants_map[full_id] = list(minfo["variants"].keys())
+        except Exception:
+            pass
+    return variants_map
+
+
+def _fetch_opencode_providers():
+    opencode_bin = _get_opencode_bin()
+    if not os.path.exists(opencode_bin):
+        return []
+
+    try:
+        res = subprocess.run(
+            [opencode_bin, "models"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        return []
+
+    variants_map = _load_opencode_variants_map()
+    by_provider = {}
+    provider_order = []
+
+    for raw_line in _strip_ansi(res.stdout).splitlines():
+        line = raw_line.strip()
+        if not line or "/" not in line or line.startswith("ERROR"):
+            continue
+        provider_name, short_id = line.split("/", 1)
+        if provider_name.lower() == "tokenharbor" and not short_id.endswith(":free"):
+            continue
+        if provider_name not in by_provider:
+            by_provider[provider_name] = []
+            provider_order.append(provider_name)
+
+        if line in variants_map:
+            explicit_variants = variants_map[line]
+            efforts = ["default"] + _sort_efforts(explicit_variants) if explicit_variants else ["default"]
+        else:
+            efforts = None
+        by_provider[provider_name].append({
+            "id": line,
+            "label": short_id,
+            "efforts": efforts,
+            "variant_ids": {},
+        })
+
+    result = []
+    for pname in provider_order:
+        result.append({
+            "backend": "opencode",
+            "name": f"🌐 OpenCode: {pname}",
+            "provider_key": pname,
+            "models": by_provider[pname],
+        })
+    return result
+
+
+def fetch_agy_catalog(force=False):
+    global AGY_CATALOG_CACHE
+    now = time.time()
+    if not force and AGY_CATALOG_CACHE.get("providers") and (now - AGY_CATALOG_CACHE.get("fetched_at", 0) < 300):
+        return AGY_CATALOG_CACHE["providers"]
+
+    providers = []
+    agy_models = _fetch_agy_cli_models()
+    if agy_models:
+        providers.append({
+            "backend": "agy",
+            "name": "🪐 Antigravity (agy)",
+            "provider_key": "agy",
+            "models": agy_models,
+        })
+
+    providers.extend(_fetch_opencode_providers())
+    AGY_CATALOG_CACHE = {"providers": providers, "fetched_at": now}
+    return providers
+
+
+def get_efforts_for_agy_model(provider_entry, model_entry):
+    if model_entry.get("efforts"):
+        return model_entry["efforts"]
+
+    if provider_entry["backend"] == "agy":
+        agy_bin = _get_agy_bin()
+        try:
+            res = subprocess.run(
+                [agy_bin, "-p", "/effort", "--output-format", "json", "--model", model_entry["id"]],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            data = json.loads(res.stdout or "{}")
+            cmd_data = data.get("command", {}).get("data", {})
+            available = cmd_data.get("available") or []
+            if cmd_data.get("adjustable") and available:
+                model_entry["efforts"] = _sort_efforts(available)
+                return model_entry["efforts"]
+        except Exception:
+            pass
+        model_entry["efforts"] = ["default"]
+        return model_entry["efforts"]
+
+    model_entry["efforts"] = ["default"]
+    return model_entry["efforts"]
+
+
+def format_agy_current_summary(chat_id):
+    cfg = get_agy_config(chat_id)
+    label = cfg.get("label") or cfg.get("model") or "По умолчанию (CLI)"
+    effort = cfg.get("effort")
+    effort_str = f" • effort: <code>{html.escape(effort)}</code>" if effort and effort != "default" else ""
+    provider = cfg.get("provider", "Antigravity (agy)")
+    return f"<b>Провайдер:</b> {html.escape(provider)}\n<b>Модель:</b> <code>{html.escape(label)}</code>{effort_str}"
+
+
+def build_agy_providers_keyboard(providers):
+    markup = InlineKeyboardMarkup()
+    for idx, p in enumerate(providers):
+        markup.add(InlineKeyboardButton(
+            text=f"{p['name']} ({len(p['models'])})",
+            callback_data=f"agyp_{idx}_0"
+        ))
+    markup.row(
+        InlineKeyboardButton("🔄 Обновить", callback_data="agy_refresh"),
+        InlineKeyboardButton("❌ Закрыть", callback_data="agy_close")
+    )
+    return markup
+
+
+def build_agy_models_keyboard(providers, pidx, page=0, per_page=10):
+    provider = providers[pidx]
+    models = provider["models"]
+    total = len(models)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+
+    start = page * per_page
+    end = min(start + per_page, total)
+
+    markup = InlineKeyboardMarkup()
+    for midx in range(start, end):
+        m = models[midx]
+        label = m["label"]
+        if len(label) > 38:
+            label = label[:35] + "…"
+        markup.add(InlineKeyboardButton(text=label, callback_data=f"agym_{pidx}_{midx}"))
+
+    nav_btns = []
+    if page > 0:
+        nav_btns.append(InlineKeyboardButton("⬅️ Назад", callback_data=f"agyp_{pidx}_{page - 1}"))
+    if page < total_pages - 1:
+        nav_btns.append(InlineKeyboardButton("➡️ Далее", callback_data=f"agyp_{pidx}_{page + 1}"))
+    if nav_btns:
+        markup.row(*nav_btns)
+
+    markup.row(
+        InlineKeyboardButton("🔙 Провайдеры", callback_data="agy_back"),
+        InlineKeyboardButton("❌ Закрыть", callback_data="agy_close")
+    )
+    return markup, page, total_pages
+
+
+def build_agy_efforts_keyboard(providers, pidx, midx, per_page=10):
+    provider = providers[pidx]
+    model = provider["models"][midx]
+    efforts = get_efforts_for_agy_model(provider, model)
+    page = midx // per_page
+
+    markup = InlineKeyboardMarkup()
+    btns = []
+    for eff in efforts:
+        eff_label = "По умолчанию" if eff == "default" else eff.upper()
+        btns.append(InlineKeyboardButton(text=eff_label, callback_data=f"agye_{pidx}_{midx}_{eff}"))
+
+    for i in range(0, len(btns), 2):
+        markup.row(*btns[i:i + 2])
+
+    markup.row(
+        InlineKeyboardButton("🔙 К моделям", callback_data=f"agyp_{pidx}_{page}"),
+        InlineKeyboardButton("❌ Закрыть", callback_data="agy_close")
+    )
+    return markup
+
+
+def _build_local_agy_cmd(cfg, task_prompt, stream_json=True, session_id=None):
+    backend = cfg.get("backend", "agy")
+    selected_model = cfg.get("model", "")
+    variant_id = cfg.get("variant_id", "")
+    effort = cfg.get("effort", "")
+
+    if backend == "opencode":
+        opencode_bin = _get_opencode_bin()
+        if not os.path.exists(opencode_bin):
+            return None, f"Ошибка: бинарник opencode не найден ({opencode_bin})."
+        model_spec = selected_model
+        if effort and effort != "default":
+            model_spec = f"{selected_model}#{effort}"
+        cmd = [opencode_bin, "run", "--auto"]
+        if stream_json:
+            cmd.extend(["--format", "json", "--thinking"])
+        if model_spec:
+            cmd.extend(["-m", model_spec])
+        if session_id:
+            cmd.extend(["-s", session_id])
+        cmd.extend(["--", task_prompt])
+        return cmd, None
+
+    agy_bin = _get_agy_bin()
+    if not os.path.exists(agy_bin):
+        return None, f"Ошибка: бинарник agy не найден ({agy_bin})."
+    cmd = [
+        agy_bin,
+        "-p", task_prompt,
+        "--output-format", "stream-json" if stream_json else "text",
+        "--dangerously-skip-permissions",
+        "--disable-slash-commands",
+    ]
+    target_model = variant_id or selected_model
+    if target_model:
+        cmd.extend(["--model", target_model])
+    if effort and effort != "default":
+        cmd.extend(["--effort", effort])
+    if session_id:
+        cmd.extend(["--conversation", session_id])
+    return cmd, None
+
+
+def _format_local_tool_action(tool_name, params):
+    arg_preview = ""
+    if isinstance(params, dict) and params:
+        for key in ("CommandLine", "command", "Path", "TargetFile", "AbsolutePath", "query", "Url", "Description", "toolSummary"):
+            if key in params and params[key]:
+                arg_preview = short_text(params[key], 90)
+                break
+        if not arg_preview:
+            arg_preview = short_text(params, 90)
+    elif params:
+        arg_preview = short_text(params, 90)
+
+    if arg_preview:
+        return f"⚙️ <code>{html.escape(short_text(tool_name, 50))}</code> <code>{html.escape(arg_preview)}</code>", f"{tool_name}: {arg_preview}"
+    return f"⚙️ <code>{html.escape(short_text(tool_name, 50))}</code>", str(tool_name)
+
+
+def run_direct_agy_interaction(chat_id, prompt_text, first_msg_id=None, use_session=True, is_background=False, task_id=None):
+    """Прямой запуск задачи в локальном agy/OpenCode без посредника Gemini с live-индикацией и стопом."""
+    global ACTION_LOGS, ABORT_FLAGS, TURN_STATS, STATUS_MSG, LOCAL_AGY_SESSIONS, ACTIVE_LOCAL_AGY_PROCS
+
+    task_prompt = (prompt_text or "").strip()
+    if not task_prompt:
+        if first_msg_id is not None:
+            finish_response(chat_id, "⚠️ Пустой запрос для /agy.", first_msg_id, "agy CLI", is_background=is_background, task_id=task_id)
+        else:
+            bot.send_message(chat_id, "⚠️ Пустой запрос для /agy.")
+        return
+
+    ABORT_FLAGS[chat_id] = False
+    ACTION_LOGS[chat_id] = []
+    TURN_STATS[chat_id] = {"rpd": 1, "tpm": 0}
+    STATUS_MSG.pop(chat_id, None)
+
+    cfg = get_agy_config(chat_id)
+    backend = cfg.get("backend", "agy")
+    selected_model = cfg.get("model", "")
+    effort = cfg.get("effort", "")
+    display_label = cfg.get("label") or selected_model or "agy CLI"
+    if effort and effort != "default":
+        display_label = f"{display_label} • {effort}"
+
+    prev_sess = LOCAL_AGY_SESSIONS.get(chat_id) if use_session else None
+    session_id = None
+    if prev_sess and prev_sess.get("backend") == backend and prev_sess.get("model") == selected_model:
+        session_id = prev_sess.get("session_id")
+
+    cmd, err_msg = _build_local_agy_cmd(cfg, task_prompt, stream_json=True, session_id=session_id)
+    if err_msg:
+        if first_msg_id is not None:
+            finish_response(chat_id, f"❌ {err_msg}", first_msg_id, display_label, is_background=is_background, task_id=task_id)
+        else:
+            bot.send_message(chat_id, f"❌ {html.escape(err_msg)}", parse_mode='HTML')
+        return
+
+    try:
+        timeout_sec = max(30, int(os.getenv("AGY_TIMEOUT", "600")))
+    except ValueError:
+        timeout_sec = 600
+
+    workdir = os.getenv("AGY_WORKDIR", "/root")
+    if not os.path.isdir(workdir):
+        workdir = os.getcwd()
+
+    abort_markup = InlineKeyboardMarkup()
+    abort_markup.add(InlineKeyboardButton("🛑 Аварийный стоп", callback_data=f"abort_{chat_id}"))
+
+    if first_msg_id is None:
+        msg = bot.send_message(
+            chat_id,
+            f"🤖 <b>{html.escape(display_label)}:</b>\n\n🚀 Запускаю агента...",
+            parse_mode='HTML',
+            reply_markup=abort_markup
+        )
+        first_msg_id = msg.message_id
+
+    status_line = ["🚀 <b>Запускаю агента...</b>"]
+    thinking_parts = []
+    actions = []
+    final_parts = []
+    plain_lines = []
+    final_result_text = ""
+    opencode_error = ""
+    new_session_id = session_id
+    total_tokens = 0
+    thinking_tokens_total = 0
+    seen_opencode_tools = set()
+    last_edit = 0.0
+
+    def edit_live(force=False):
+        nonlocal last_edit
+        now = time.time()
+        min_gap = 0.45 if force else 0.9
+        if not force and (now - last_edit) < min_gap:
+            return
+        if force and (now - last_edit) < 0.35:
+            return
+        last_edit = now
+
+        parts = [f"🤖 <b>{html.escape(display_label)}</b>", "", status_line[0]]
+
+        if thinking_parts:
+            think_text = "".join(thinking_parts).strip()
+            if len(think_text) > 450:
+                think_text = "…" + think_text[-450:]
+            if think_text:
+                parts.extend(["", "<b>💭 Размышления:</b>", f"<blockquote>{html.escape(think_text)}</blockquote>"])
+
+        if actions:
+            parts.extend(["", "<b>🛠 Действия:</b>", *actions[-8:]])
+
+        if final_parts:
+            preview = "".join(final_parts).strip()
+            if len(preview) > 1200:
+                preview = "…" + preview[-1200:]
+            if preview:
+                parts.extend(["", "<b>💬 Ответ:</b>", html.escape(preview)])
+
+        text = "\n".join(parts)
+        if len(text) > 3900:
+            text = text[:3897] + "…"
+
+        safe_edit_message(chat_id, first_msg_id, text, parse_mode='HTML', reply_markup=abort_markup)
+
+    def add_action(line, log_val=None):
+        actions.append(line)
+        ACTION_LOGS[chat_id].append(("local_agy", log_val or line))
+
+    def process_ndjson_line(raw_line):
+        nonlocal final_result_text, opencode_error, new_session_id, total_tokens, thinking_tokens_total
+
+        line = _strip_ansi(raw_line).strip()
+        if not line:
+            return
+        if not line.startswith("{"):
+            plain_lines.append(line)
+            return
+
+        try:
+            evt = json.loads(line)
+        except Exception:
+            plain_lines.append(line)
+            return
+
+        if backend == "agy":
+            ev_name = evt.get("event")
+            if evt.get("conversation_id"):
+                new_session_id = evt["conversation_id"]
+
+            if ev_name == "step_update":
+                su = evt.get("step_update") or {}
+                if su.get("conversation_id"):
+                    new_session_id = su["conversation_id"]
+                step_type = su.get("step_type", "")
+                state = su.get("state", "")
+
+                if step_type == "tool":
+                    tool_name = su.get("tool_name") or (su.get("tool_info") or {}).get("name") or "tool"
+                    if state == "ACTIVE":
+                        params = (su.get("tool_info") or {}).get("parameters")
+                        act_line, log_val = _format_local_tool_action(tool_name, params)
+                        add_action(act_line, log_val)
+                        status_line[0] = f"⚙️ <b>Выполняю:</b> <code>{html.escape(short_text(tool_name, 50))}</code>"
+                        edit_live(True)
+                    elif state == "DONE":
+                        edit_live(False)
+
+                elif step_type in ("agent_response", "thinking", "thought", "planner_response"):
+                    thought_chunk = (
+                        su.get("thought_delta")
+                        or su.get("thinking_delta")
+                        or su.get("thought")
+                        or su.get("thinking")
+                        or ""
+                    )
+                    if thought_chunk:
+                        thinking_parts.append(thought_chunk)
+                        status_line[0] = "🧠 <b>Размышляю...</b>"
+                        edit_live(False)
+
+                    txt_chunk = su.get("text_delta") or ""
+                    if txt_chunk:
+                        final_parts.append(txt_chunk)
+                        status_line[0] = "✍️ <b>Пишу ответ...</b>"
+                        edit_live(False)
+                    elif state == "ACTIVE" and not thought_chunk:
+                        status_line[0] = "🧠 <b>Размышляю / планирую...</b>"
+                        edit_live(False)
+
+                    usage = su.get("usage") or {}
+                    if usage:
+                        in_t = usage.get("input_tokens") or 0
+                        out_t = usage.get("output_tokens") or 0
+                        th_t = usage.get("thinking_tokens") or 0
+                        total_tokens += (in_t + out_t) or (usage.get("total_tokens") or 0)
+                        if th_t:
+                            thinking_tokens_total += th_t
+                            if not thinking_parts:
+                                add_action(f"🧠 <i>Размышлял ({th_t} ток.)</i>", f"thinking: {th_t} tokens")
+                                edit_live(False)
+
+            elif ev_name == "result":
+                res_obj = evt.get("result") or {}
+                if res_obj.get("conversation_id"):
+                    new_session_id = res_obj["conversation_id"]
+                if res_obj.get("response"):
+                    final_result_text = res_obj["response"]
+                usage = res_obj.get("usage") or {}
+                if usage and not total_tokens:
+                    total_tokens = (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
+
+        else:
+            ev_type = evt.get("type")
+            if evt.get("sessionID"):
+                new_session_id = evt["sessionID"]
+            part = evt.get("part") or {}
+
+            if ev_type == "step_start":
+                status_line[0] = "🧠 <b>Думаю...</b>"
+                edit_live(False)
+
+            elif ev_type == "reasoning":
+                txt = (part.get("text") or "").strip()
+                if txt:
+                    thinking_parts.append(txt + "\n")
+                    add_action(f"🧠 <code>{html.escape(short_text(txt, 110))}</code>", f"thought: {short_text(txt, 140)}")
+                status_line[0] = "🧠 <b>Размышляю...</b>"
+                edit_live(False)
+
+            elif ev_type == "tool_use":
+                call_id = part.get("id") or part.get("partID")
+                tool_name = part.get("tool") or "tool"
+                tstate = part.get("state") or {}
+                tinput = tstate.get("input")
+                if call_id not in seen_opencode_tools:
+                    if call_id:
+                        seen_opencode_tools.add(call_id)
+                    act_line, log_val = _format_local_tool_action(tool_name, tinput)
+                    add_action(act_line, log_val)
+                status_line[0] = f"⚙️ <b>Выполняю:</b> <code>{html.escape(short_text(tool_name, 50))}</code>"
+                edit_live(True)
+
+            elif ev_type == "text":
+                txt = part.get("text") or ""
+                if txt:
+                    final_parts.append(txt)
+                    status_line[0] = "✍️ <b>Пишу ответ...</b>"
+                    edit_live(False)
+
+            elif ev_type == "step_finish":
+                toks = part.get("tokens") or {}
+                if toks:
+                    total_tokens += (toks.get("input") or 0) + (toks.get("output") or 0) + (toks.get("reasoning") or 0)
+
+            elif ev_type == "retry":
+                attempt = evt.get("attempt") or "?"
+                err_obj = evt.get("error") or {}
+                retry_msg = err_obj.get("message") or err_obj.get("type") or "повтор запроса..."
+                status_line[0] = f"⏳ <b>Повтор #{attempt}:</b> <code>{html.escape(short_text(retry_msg, 80))}</code>"
+                edit_live(True)
+
+            elif ev_type == "error":
+                err_obj = evt.get("error") or {}
+                opencode_error = err_obj.get("message") or err_obj.get("type") or json.dumps(err_obj, ensure_ascii=False)
+
+    def _run_stream_once(run_cmd):
+        nonlocal opencode_error
+        opencode_error = ""
+        proc_local = None
+        sel_local = None
+        try:
+            with tempfile.TemporaryFile(mode="w+b") as err_f:
+                proc_local = subprocess.Popen(
+                    run_cmd,
+                    cwd=workdir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=err_f,
+                    start_new_session=True,
+                )
+                ACTIVE_LOCAL_AGY_PROCS[chat_id] = proc_local
+
+                sel_local = selectors.DefaultSelector()
+                sel_local.register(proc_local.stdout, selectors.EVENT_READ)
+
+                buf = b""
+                eof = False
+                start_ts = time.time()
+
+                while not eof or proc_local.poll() is None:
+                    if ABORT_FLAGS.get(chat_id):
+                        status_line[0] = "🛑 <b>Останавливаю агента...</b>"
+                        edit_live(True)
+                        _stop_process_group(proc_local)
+                        return "aborted", 0, ""
+
+                    if time.time() - start_ts > timeout_sec:
+                        _stop_process_group(proc_local)
+                        return "timeout", 0, ""
+
+                    events = sel_local.select(timeout=0.25)
+                    if events:
+                        chunk = os.read(proc_local.stdout.fileno(), 4096)
+                        if not chunk:
+                            eof = True
+                            try:
+                                sel_local.unregister(proc_local.stdout)
+                            except Exception:
+                                pass
+                            if buf:
+                                process_ndjson_line(buf.decode("utf-8", errors="replace"))
+                                buf = b""
+                        else:
+                            buf += chunk
+                            while b"\n" in buf:
+                                raw_line, buf = buf.split(b"\n", 1)
+                                process_ndjson_line(raw_line.decode("utf-8", errors="replace"))
+                    elif eof and proc_local.poll() is None:
+                        time.sleep(0.1)
+
+                rc_local = proc_local.wait()
+                err_f.seek(0)
+                stderr_local = _strip_ansi(err_f.read().decode("utf-8", errors="replace")).strip()
+                return "done", rc_local, stderr_local
+        finally:
+            if sel_local is not None:
+                try:
+                    sel_local.close()
+                except Exception:
+                    pass
+            if proc_local is not None and proc_local.stdout is not None:
+                try:
+                    proc_local.stdout.close()
+                except Exception:
+                    pass
+            if ACTIVE_LOCAL_AGY_PROCS.get(chat_id) is proc_local:
+                ACTIVE_LOCAL_AGY_PROCS.pop(chat_id, None)
+
+    try:
+        outcome, rc, stderr_text = _run_stream_once(cmd)
+
+        if outcome == "done" and backend == "opencode" and effort and effort != "default":
+            combined_err = f"{opencode_error}\n{stderr_text}"
+            if "variant unavailable" in combined_err.lower() and not final_parts and not final_result_text:
+                fallback_cfg = dict(cfg)
+                fallback_cfg["effort"] = "default"
+                fallback_cmd, fb_err = _build_local_agy_cmd(fallback_cfg, task_prompt, stream_json=True, session_id=None)
+                if not fb_err and fallback_cmd:
+                    if str(chat_id) in AGY_SETTINGS:
+                        AGY_SETTINGS[str(chat_id)]["effort"] = "default"
+                        save_agy_settings()
+                    effort = "default"
+                    display_label = cfg.get("label") or selected_model or "agy CLI"
+                    add_action(f"⚠️ <i>Вариант effort не поддерживается — использую default</i>", "effort fallback -> default")
+                    status_line[0] = "🔄 <b>Повторяю со стандартным effort...</b>"
+                    edit_live(True)
+                    plain_lines.clear()
+                    outcome, rc, stderr_text = _run_stream_once(fallback_cmd)
+
+        TURN_STATS[chat_id]["tpm"] = total_tokens
+
+        if outcome == "aborted":
+            finish_response(
+                chat_id,
+                "🛑 Выполнение локального агента остановлено пользователем.",
+                first_msg_id,
+                display_label,
+                is_background=is_background,
+                task_id=task_id,
+            )
+            return
+
+        if outcome == "timeout":
+            finish_response(
+                chat_id,
+                f"⏱ Превышен таймаут ожидания ({timeout_sec} сек).",
+                first_msg_id,
+                display_label,
+                is_background=is_background,
+                task_id=task_id,
+            )
+            return
+
+        final_answer = (final_result_text or "".join(final_parts)).strip()
+        if not final_answer and plain_lines:
+            final_answer = "\n".join(plain_lines).strip()
+
+        if opencode_error and not final_answer:
+            final_answer = f"❌ Ошибка провайдера: {opencode_error}"
+        elif rc != 0 and not final_answer:
+            if use_session and session_id:
+                LOCAL_AGY_SESSIONS.pop(chat_id, None)
+            final_answer = f"❌ Ошибка (код {rc}): {stderr_text or 'пустой вывод'}"
+        elif not final_answer:
+            final_answer = "✅ Агент завершил задачу без текстового вывода."
+
+        if use_session and rc == 0 and new_session_id:
+            LOCAL_AGY_SESSIONS[chat_id] = {
+                "backend": backend,
+                "model": selected_model,
+                "session_id": new_session_id,
+            }
+
+        finish_response(
+            chat_id,
+            final_answer,
+            first_msg_id,
+            display_label,
+            is_background=is_background,
+            task_id=task_id,
+        )
+
+    except Exception as e:
+        active_p = ACTIVE_LOCAL_AGY_PROCS.get(chat_id)
+        _stop_process_group(active_p)
+        finish_response(
+            chat_id,
+            f"❌ Ошибка запуска агента: {str(e)}",
+            first_msg_id,
+            display_label,
+            is_background=is_background,
+            task_id=task_id,
+        )
+
+
+def agy(prompt: str) -> str:
+    """Делегирует сложную задачу локальному агенту CLI (agy или OpenCode, выбранному в /agy) в этом контейнере (код, анализ файлов, отладка, многошаговые задачи)."""
+    global CURRENT_CHAT_ID, ACTION_LOGS, ABORT_FLAGS
+
+    task_prompt = (prompt or "").strip()
+    if not task_prompt:
+        return "Ошибка: пустой текст задачи для agy."
+
+    cfg = get_agy_config(CURRENT_CHAT_ID)
+    selected_model = cfg.get("model", "")
+    effort = cfg.get("effort", "")
+    display_label = cfg.get("label") or selected_model or "CLI по умолчанию"
+    if effort and effort != "default":
+        display_label = f"{display_label} • {effort}"
+
+    if CURRENT_CHAT_ID:
+        ACTION_LOGS.setdefault(CURRENT_CHAT_ID, []).append(("local_agy", f"[{display_label}] {task_prompt}"))
+        short_p = task_prompt if len(task_prompt) <= 80 else task_prompt[:77] + "…"
+        status_text = (
+            f"🤖 <b>Выполняю задачу через agy</b> (<code>{html.escape(display_label)}</code>):\n"
+            f"<i>{html.escape(short_p)}</i>"
+        )
+        set_status(CURRENT_CHAT_ID, status_text, show_abort=True)
+
+    try:
+        timeout_sec = max(30, int(os.getenv("AGY_TIMEOUT", "600")))
+    except ValueError:
+        timeout_sec = 600
+
+    workdir = os.getenv("AGY_WORKDIR", "/root")
+    if not os.path.isdir(workdir):
+        workdir = os.getcwd()
+
+    cmd, err_msg = _build_local_agy_cmd(cfg, task_prompt, stream_json=False)
+    if err_msg:
+        return err_msg
+
+    def _run_plain(run_cmd):
+        proc_local = None
+        try:
+            with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
+                proc_local = subprocess.Popen(
+                    run_cmd,
+                    cwd=workdir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_f,
+                    stderr=err_f,
+                    start_new_session=True,
+                )
+
+                start_ts = time.time()
+                while proc_local.poll() is None:
+                    if CURRENT_CHAT_ID and ABORT_FLAGS.get(CURRENT_CHAT_ID):
+                        _stop_process_group(proc_local)
+                        return "aborted", 0, "", ""
+
+                    if time.time() - start_ts > timeout_sec:
+                        _stop_process_group(proc_local)
+                        return "timeout", 0, "", ""
+
+                    time.sleep(0.5)
+
+                out_f.seek(0)
+                err_f.seek(0)
+                out_t = _strip_ansi(out_f.read().decode("utf-8", errors="replace")).strip()
+                err_t = _strip_ansi(err_f.read().decode("utf-8", errors="replace")).strip()
+                return "done", proc_local.returncode, out_t, err_t
+        except Exception as exc:
+            _stop_process_group(proc_local)
+            raise exc
+
+    try:
+        outcome, rc, stdout_text, stderr_text = _run_plain(cmd)
+        if outcome == "aborted":
+            return "Выполнение задачи агентом прервано пользователем."
+        if outcome == "timeout":
+            return f"Ошибка: агент превысил таймаут ({timeout_sec} сек)."
+
+        if cfg.get("backend") == "opencode" and effort and effort != "default" and rc != 0 and not stdout_text and "variant unavailable" in stderr_text.lower():
+            fallback_cfg = dict(cfg)
+            fallback_cfg["effort"] = "default"
+            fb_cmd, fb_err = _build_local_agy_cmd(fallback_cfg, task_prompt, stream_json=False)
+            if not fb_err and fb_cmd:
+                if CURRENT_CHAT_ID and str(CURRENT_CHAT_ID) in AGY_SETTINGS:
+                    AGY_SETTINGS[str(CURRENT_CHAT_ID)]["effort"] = "default"
+                    save_agy_settings()
+                outcome, rc, stdout_text, stderr_text = _run_plain(fb_cmd)
+                if outcome == "aborted":
+                    return "Выполнение задачи агентом прервано пользователем."
+                if outcome == "timeout":
+                    return f"Ошибка: агент превысил таймаут ({timeout_sec} сек)."
+
+        output = stdout_text if stdout_text else stderr_text
+        if rc != 0 and not stdout_text:
+            output = f"Ошибка (код {rc}): {stderr_text or 'пустой вывод'}"
+        elif not output:
+            output = "Агент завершил задачу без текстового вывода."
+
+        max_len = 12000
+        if len(output) > max_len:
+            output = f"...[вывод сокращён, показаны последние {max_len} символов]...\n" + output[-max_len:]
+
+        return output
+    except Exception as e:
+        return f"Ошибка запуска агента: {str(e)}"
+
+
 def search_web_tool(query: str) -> str:
     global CURRENT_CHAT_ID, ACTION_LOGS
 
@@ -978,6 +2007,32 @@ def download_file_tool(url: str) -> str:
         set_status(CURRENT_CHAT_ID, status_text, show_abort=True)
 
     return web_search.download_file_tool(url)
+
+
+def browser_tool(action: str = "read", url: str = "", target: str = "", text: str = "") -> str:
+    """Управление браузером PinchTab (ghost-chrome): чтение страниц, JS-сайтов и взаимодействие.
+    action: 'read' (текст страницы), 'snap' (интерактивные элементы e0, e1...), 'click', 'fill', 'type', 'press', 'scroll', 'close'.
+    url: адрес страницы (нужен при первом открытии или переходе).
+    target: ref элемента (например 'e5') или CSS-селектор для click/fill/type/scroll.
+    text: текст для fill/type, клавиша для press (например 'Enter') или пиксели для scroll.
+    """
+    global CURRENT_CHAT_ID, ACTION_LOGS
+
+    session_key = str(CURRENT_CHAT_ID) if CURRENT_CHAT_ID else "default"
+    summary = f"{action}: {url or target or text}".strip(": ")
+    if CURRENT_CHAT_ID:
+        ACTION_LOGS.setdefault(CURRENT_CHAT_ID, []).append(("browser", summary))
+        short_s = summary if len(summary) <= 80 else summary[:77] + "…"
+        status_text = f"🌐 <b>Браузер (PinchTab):</b>\n<code>{html.escape(short_s)}</code>"
+        set_status(CURRENT_CHAT_ID, status_text, show_abort=True)
+
+    return browser_client.browser_action(
+        action=action,
+        url=url,
+        target=target,
+        text=text,
+        session_key=session_key,
+    )
 
 
 def send_file_to_telegram(filepath: str) -> str:
@@ -1014,6 +2069,10 @@ def delete_scheduled_task_tool(task_id: str) -> str:
 
     ACTION_LOGS.setdefault(CURRENT_CHAT_ID, []).append(("delete_task", task_id))
 
+    if task.is_task_protected(CURRENT_CHAT_ID, task_id):
+        task.log_task_event(f"BLOCKED_DELETE: Chat={CURRENT_CHAT_ID} | ID={task_id} | Deleted_by=AI_AGENT (protected=True)")
+        return f"Error: Task {task_id} is protected from deletion by the user. Do NOT delete it."
+
     if task.delete_task(CURRENT_CHAT_ID, task_id, deleted_by="AI_AGENT"):
         return f"Success: Task {task_id} has been permanently deleted from the schedule."
 
@@ -1034,7 +2093,8 @@ def list_my_tasks_tool() -> str:
 
     res = "Active Tasks:\n"
     for t in tasks:
-        res += f"- ID: {t['id']}, CRON: {t['cron']}, Prompt: {t['prompt']}\n"
+        prot = " [PROTECTED - DO NOT DELETE]" if t.get("protected") else ""
+        res += f"- ID: {t['id']}, CRON: {t['cron']}{prot}, Prompt: {t['prompt']}\n"
 
     return res
 
@@ -1124,7 +2184,7 @@ def get_models_lists():
     return priority, other
 
 
-def get_models_keyboard(show_all=False):
+def get_models_keyboard(show_all=False, chat_id=None):
     global PRIORITY_MODELS_CACHE, OTHER_MODELS_CACHE, AVAILABLE_MODELS, MODEL_RPM_LIMITS
 
     if not PRIORITY_MODELS_CACHE and not OTHER_MODELS_CACHE:
@@ -1132,6 +2192,12 @@ def get_models_keyboard(show_all=False):
         AVAILABLE_MODELS = PRIORITY_MODELS_CACHE + OTHER_MODELS_CACHE
 
     markup = InlineKeyboardMarkup()
+    markup.add(
+        InlineKeyboardButton(
+            text=format_local_agy_button_label(chat_id),
+            callback_data=f"mod_{LOCAL_AGY_MODEL_ID}"
+        )
+    )
 
     for model_name in PRIORITY_MODELS_CACHE:
         clean_name = model_name.replace('models/', '')
@@ -1158,13 +2224,14 @@ def init_models(model_name, role="admin", mode="auto"):
     clean_name = model_name.lower()
     is_gemma = "gemma" in clean_name
     is_antigravity = "antigravity" in clean_name
+    is_local_agy = is_local_agy_model_name(model_name)
 
     if is_gemma:
         model_agent = genai.GenerativeModel(model_name=model_name)
         chat_agent = model_agent.start_chat()
         model_advisor = genai.GenerativeModel(model_name=model_name)
 
-    elif is_antigravity:
+    elif is_antigravity or is_local_agy:
         chat_agent = None
         model_advisor = None
 
@@ -1182,7 +2249,9 @@ def init_models(model_name, role="admin", mode="auto"):
                 model_name=model_name,
                 tools=[
                     execute_bash,
+                    agy,
                     search_web_tool,
+                    browser_tool,
                     download_file_tool,
                     send_file_to_telegram,
                     delete_scheduled_task_tool,
@@ -1652,6 +2721,36 @@ def execute_scheduled_task(chat_id, prompt, model_name, task_id):
         TURN_STATS[chat_id] = {"rpd": 0, "tpm": 0}
         CONSECUTIVE_SLEEPS[chat_id] = 0
 
+        if is_local_agy_model_name(model_name):
+            clear_status(chat_id)
+            is_protected = task.is_task_protected(chat_id, task_id)
+            if is_protected:
+                self_delete_rule = (
+                    f"3. Self-Deletion: FORBIDDEN. This task ({task_id}) is PROTECTED from deletion by the user. "
+                    f"NEVER remove or edit it in `/root/ai_files/tasks/tasks.json`.\n"
+                )
+            else:
+                self_delete_rule = (
+                    f"3. Self-Deletion: Do NOT delete recurring tasks just because a run finished.\n"
+                )
+            full_prompt = (
+                f"[SYSTEM: BACKGROUND TASK RUNNER]\n"
+                f"1. You are running as a background scheduled task (ID: {task_id}).\n"
+                f"2. State Management: Keep persistent state between runs in `/app/downloads/tasks/state_{task_id}.txt` if needed.\n"
+                f"{self_delete_rule}"
+                f"4. Complete the task using your local tools and return a concise final report.\n\n"
+                f"TASK:\n{prompt}"
+            )
+            run_direct_agy_interaction(
+                chat_id,
+                full_prompt,
+                first_msg_id=msg_first.message_id,
+                use_session=False,
+                is_background=True,
+                task_id=task_id,
+            )
+            return
+
         if "antigravity" in clean_model_name.lower():
             clear_status(chat_id)
 
@@ -1665,12 +2764,25 @@ def execute_scheduled_task(chat_id, prompt, model_name, task_id):
             )
             return
 
+        is_protected = task.is_task_protected(chat_id, task_id)
+        if is_protected:
+            self_delete_rule = (
+                f"4. Self-Deletion: FORBIDDEN. This task ({task_id}) is PROTECTED from deletion by the user. "
+                f"NEVER call `delete_scheduled_task_tool` for it.\n"
+            )
+        else:
+            self_delete_rule = (
+                f"4. Self-Deletion: ONLY if your instructions explicitly say to stop or delete the task after a condition is met, "
+                f"use the `delete_scheduled_task_tool(task_id)` passing your ID: {task_id}. "
+                f"Do NOT delete recurring tasks just because a run finished.\n"
+            )
+
         task_specific_instructions = (
             f"\n\n[SYSTEM: BACKGROUND TASK RUNNER]\n"
             f"1. You are currently running as a background scheduled task.\n"
             f"2. Your unique Task ID is: {task_id}\n"
             f"3. State Management: You have no memory of previous runs. If you need to keep track of counts or data between executions, you MUST use the `execute_bash` tool to read/write to a text file in `/app/downloads/tasks/state_{task_id}.txt`.\n"
-            f"4. Self-Deletion: If your instructions say to stop or delete the task after a certain condition, use the `delete_scheduled_task_tool(task_id)` passing your ID: {task_id}.\n"
+            f"{self_delete_rule}"
             f"5. Try to combine your bash commands into a single script execution to save time. Do not make more than 1-2 bash calls per execution.\n"
             f"6. Complete the user's prompt using your tools, and provide the final report.\n"
             f"7. Return EXACTLY ONE tool call at a time. Do NOT use parallel function calling."
@@ -1682,7 +2794,9 @@ def execute_scheduled_task(chat_id, prompt, model_name, task_id):
             model_name=model_name,
             tools=[
                 execute_bash,
+                agy,
                 search_web_tool,
+                browser_tool,
                 download_file_tool,
                 send_file_to_telegram,
                 delete_scheduled_task_tool,
@@ -1727,7 +2841,7 @@ def send_welcome(message):
     bot.reply_to(
         message,
         "👋 Привет, Админ!\nВыбери модель Gemini:",
-        reply_markup=get_models_keyboard()
+        reply_markup=get_models_keyboard(chat_id=message.chat.id)
     )
 
 
@@ -1743,6 +2857,9 @@ def send_help(message):
         "🔸 /start — Выбор модели\n"
         "🔸 /help — Показать эту справку\n"
         "🔸 /gemini — Выбрать активную модель ИИ\n"
+        "🔸 /agy — Настроить модель и effort локального агента (agy / OpenCode)\n"
+        "🔸 /agy запрос — Отправить запрос напрямую в agy без Gemini\n"
+        "🔸 /agy new — Сбросить контекст прямой сессии /agy\n"
         "🔸 /changekey — Сменить текущий API-ключ Gemini\n"
         "🔸 /status — Посмотреть загрузку лимитов (RPM, TPM, RPD)\n"
         "🔸 /reload — Перезагрузить конфиги (models.txt, prompts.txt)\n"
@@ -1751,13 +2868,442 @@ def send_help(message):
         "🔸 /search — Поиск по базам данных (csv) и архивам (zip, 7z)\n"
         "🔸 /task — Создать задачу по расписанию\n"
         "🔸 /tasks — Список активных задач\n"
-        "🔸 /deltask — Удалить задачу\n\n"
+        "🔸 /deltask — Удалить задачу\n"
+        "🔸 /proxy — Управление локальным прокси (sing-box)\n"
+        "🔸 /panel — Открыть Mini App панель сервера\n\n"
         "💡 <b>Скрытые команды:</b>\n"
         "<code>!команда</code> — Выполнить bash-команду напрямую (без ИИ)\n"
-        "<code>#запрос</code> — Выполнить запрос через ИИ-советника (вернет только команду)"
+        "<code>#запрос</code> — Выполнить запрос через ИИ-советника (вернет только команду)\n\n"
+        "🤖 <b>Инструмент agy (локальный Antigravity / OpenCode):</b>\n"
+        "1) <code>/agy</code> — настроить модель и effort (доступны модели <code>agy</code> и OpenCode).\n"
+        "2) <code>/agy ваш запрос</code> — прямой запуск задачи в <code>agy</code>/OpenCode без посредника Gemini (с live-статусом и аварийным стопом).\n"
+        "3) В режиме <i>Админ</i> (Gemini/Gemma) можно также писать <code>через agy ...</code>."
     )
 
-    bot.reply_to(message, help_text, parse_mode='HTML')
+    bot.reply_to(message, help_text, parse_mode='HTML', reply_markup=get_persistent_panel_keyboard(admin_id=message.from_user.id))
+
+
+@bot.message_handler(func=lambda m: bool(m.from_user and m.from_user.id in ADMIN_IDS and (m.text or "").strip() == "📋 Команды"))
+def commands_button_handler(message):
+    send_help(message)
+
+
+TG_PROXY_DIR = "/root/tg-proxy"
+TG_PROXY_URL = "http://127.0.0.1:11808"
+TG_PROXY_PIDFILE = os.path.join(TG_PROXY_DIR, "sing-box.pid")
+TG_PROXY_SELECTED = os.path.join(TG_PROXY_DIR, "selected_proxies.json")
+TG_PROXY_CONFIG = os.path.join(TG_PROXY_DIR, "config.json")
+TG_PROXY_LOG = os.path.join(TG_PROXY_DIR, "singbox.log")
+TG_PROXY_LIST = "/root/www/working_safe_proxies.txt"
+_PROXY_JOB_LOCK = threading.Lock()
+_PROXY_JOB_ACTIVE = {"name": None}
+
+
+def _get_singbox_pid() -> int | None:
+    if os.path.exists(TG_PROXY_PIDFILE):
+        try:
+            raw = open(TG_PROXY_PIDFILE, "r", encoding="utf-8").read().strip()
+            if raw.isdigit():
+                pid = int(raw)
+                os.kill(pid, 0)
+                return pid
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(["pgrep", "-f", "sing-box run"], capture_output=True, text=True, timeout=2)
+        if res.returncode == 0:
+            first = res.stdout.strip().splitlines()[0].strip()
+            if first.isdigit():
+                return int(first)
+    except Exception:
+        pass
+    return None
+
+
+def _is_proxy_port_open(host="127.0.0.1", port=11808, timeout=1.0) -> bool:
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _bot_uses_proxy() -> str:
+    return (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+
+
+def _read_selected_proxies() -> dict:
+    try:
+        if os.path.exists(TG_PROXY_SELECTED):
+            with open(TG_PROXY_SELECTED, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _count_working_proxies() -> int:
+    try:
+        if not os.path.exists(TG_PROXY_LIST):
+            return 0
+        with open(TG_PROXY_LIST, "r", encoding="utf-8", errors="ignore") as f:
+            return sum(1 for line in f if line.strip() and not line.strip().startswith("#"))
+    except Exception:
+        return 0
+
+
+def _build_proxy_keyboard() -> InlineKeyboardMarkup:
+    markup = InlineKeyboardMarkup()
+    markup.row(
+        InlineKeyboardButton(text="▶️ Включить прокси", callback_data="proxy_enable"),
+        InlineKeyboardButton(text="⏹ Отключить прокси", callback_data="proxy_disable"),
+    )
+    markup.row(
+        InlineKeyboardButton(text="🔁 Переключить прокси", callback_data="proxy_switch"),
+        InlineKeyboardButton(text="🔄 Обновить прокси", callback_data="proxy_update"),
+    )
+    markup.row(
+        InlineKeyboardButton(text="🌐 Проверить IP прокси", callback_data="proxy_check_ip"),
+    )
+    markup.row(
+        InlineKeyboardButton(text="✖️ Закрыть", callback_data="proxy_close"),
+    )
+    return markup
+
+
+def _get_configured_proxy_endpoints() -> dict:
+    """Return active proxy endpoints from singbox.log, falling back to config.json."""
+    tag_map = {}
+    groups = {"telegram": [], "google_ai": []}
+    try:
+        with open(TG_PROXY_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        outbounds = cfg.get("outbounds", [])
+        for ob in outbounds:
+            tag = ob.get("tag")
+            if tag and ob.get("server"):
+                tag_map[tag] = f"{ob.get('server')}:{ob.get('server_port')}"
+        for ob in outbounds:
+            if ob.get("tag") == "auto_tg":
+                groups["telegram"] = [tag_map[t] for t in ob.get("outbounds", []) if t in tag_map]
+            elif ob.get("tag") == "auto_ai":
+                groups["google_ai"] = [tag_map[t] for t in ob.get("outbounds", []) if t in tag_map]
+    except Exception:
+        pass
+
+    last_out = _parse_last_outbounds_from_log()
+    tg_active = last_out.get("telegram") or (groups["telegram"][0] if groups["telegram"] else None)
+    ai_active = last_out.get("google_ai") or (groups["google_ai"][0] if groups["google_ai"] else None)
+    return {
+        "tg_active": tg_active,
+        "ai_active": ai_active,
+        "tg_from_log": bool(last_out.get("telegram")),
+        "ai_from_log": bool(last_out.get("google_ai")),
+        "tg_pool": groups["telegram"],
+        "ai_pool": groups["google_ai"],
+    }
+
+
+def _format_bot_proxy_line(bot_proxy: str, endpoints: dict) -> str:
+    if not bot_proxy:
+        return "⚪️ Нет (напрямую)"
+    tg_ip = endpoints.get("tg_active")
+    ai_ip = endpoints.get("ai_active")
+    if tg_ip or ai_ip:
+        parts = []
+        if tg_ip:
+            parts.append(f"TG: <code>{html.escape(tg_ip)}</code>")
+        if ai_ip:
+            parts.append(f"AI: <code>{html.escape(ai_ip)}</code>")
+        return f"🟢 Да ({' · '.join(parts)})"
+    return f"🟢 Да (<code>{html.escape(bot_proxy)}</code>)"
+
+
+def _format_proxy_status_text() -> str:
+    pid = _get_singbox_pid()
+    port_ok = _is_proxy_port_open()
+    bot_proxy = _bot_uses_proxy()
+    selected = _read_selected_proxies()
+    endpoints = _get_configured_proxy_endpoints()
+    list_count = _count_working_proxies()
+
+    sb_status = f"🟢 Запущен (PID {pid})" if pid else "🔴 Остановлен"
+    port_status = "открыт" if port_ok else "закрыт"
+    env_status = _format_bot_proxy_line(bot_proxy, endpoints)
+
+    lines = [
+        "🛡 <b>Управление прокси (sing-box)</b>\n",
+        f"• sing-box: {sb_status} · порт 11808: {port_status}",
+        f"• Бот через прокси: {env_status}",
+        f"• Прокси в списке: <b>{list_count}</b>",
+    ]
+    if selected:
+        updated = selected.get("updated_at", "—")
+        lines.append(f"• Последний отбор: <code>{html.escape(str(updated))}</code>")
+        tg_list = selected.get("telegram") or []
+        ai_list = selected.get("google_ai_agy") or []
+        if tg_list:
+            tg_str = ", ".join(f"{x.get('scheme')}://{x.get('server')}:{x.get('server_port')}" for x in tg_list[:3])
+            lines.append(f"• auto_tg: <code>{html.escape(tg_str)}</code>")
+        if ai_list:
+            ai_str = ", ".join(f"{x.get('scheme')}://{x.get('server')}:{x.get('server_port')}" for x in ai_list[:3])
+            lines.append(f"• auto_ai: <code>{html.escape(ai_str)}</code>")
+
+    with _PROXY_JOB_LOCK:
+        active_job = _PROXY_JOB_ACTIVE["name"]
+    if active_job:
+        lines.append(f"\n⏳ Сейчас выполняется: <b>{html.escape(active_job)}</b>")
+    return "\n".join(lines)
+
+
+def _spawn_detached_shell(cmd: str):
+    subprocess.Popen(
+        ["bash", "-c", cmd],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _parse_last_outbounds_from_log() -> dict:
+    """Return latest outbound server info for api.telegram.org and generativelanguage.googleapis.com."""
+    tag_map = {}
+    try:
+        with open(TG_PROXY_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        for ob in cfg.get("outbounds", []):
+            tag = ob.get("tag")
+            if tag and ob.get("server"):
+                tag_map[tag] = f"{ob.get('type')}://{ob.get('server')}:{ob.get('server_port')}"
+    except Exception:
+        pass
+
+    result = {"telegram": None, "google_ai": None}
+    if not os.path.exists(TG_PROXY_LOG):
+        return result
+
+    try:
+        dq = deque(maxlen=400)
+        with open(TG_PROXY_LOG, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                dq.append(line.strip())
+
+        conn_target = {}
+        for line in dq:
+            m_in = re.search(r"\[(\d+)\s+\d+ms\]\s+inbound connection to ([^\s:]+)", line)
+            if m_in:
+                conn_target[m_in.group(1)] = m_in.group(2)
+                continue
+            m_out = re.search(r"\[(\d+)\s+\d+ms\]\s+outbound/([^\[]+)\[([^\]]+)\]:", line)
+            if m_out:
+                cid, otype, otag = m_out.group(1), m_out.group(2), m_out.group(3)
+                host = conn_target.get(cid, "")
+                desc = tag_map.get(otag, f"{otype}[{otag}]")
+                if "api.telegram.org" in host:
+                    result["telegram"] = desc
+                elif "generativelanguage.googleapis.com" in host or "googleapis.com" in host:
+                    result["google_ai"] = desc
+    except Exception:
+        pass
+    return result
+
+
+def _run_proxy_switch_worker(chat_id: int, message_id: int):
+    try:
+        proc = subprocess.run(
+            ["python3", os.path.join(TG_PROXY_DIR, "select_proxies.py"), "--no-restart"],
+            cwd=TG_PROXY_DIR,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-1200:]
+            safe_edit_message(
+                chat_id,
+                message_id,
+                f"❌ <b>Ошибка переключения прокси</b> (rc={proc.returncode}):\n<pre>{html.escape(err_tail)}</pre>",
+                parse_mode='HTML',
+                reply_markup=_build_proxy_keyboard(),
+            )
+            return
+
+        selected = _read_selected_proxies()
+        tg_list = selected.get("telegram") or []
+        ai_list = selected.get("google_ai_agy") or []
+        summary_lines = ["✅ <b>Новые прокси выбраны и проверены</b>"]
+        if tg_list:
+            top = tg_list[0]
+            summary_lines.append(f"• auto_tg: <code>{html.escape(str(top.get('scheme')))}://{html.escape(str(top.get('server')))}:{top.get('server_port')}</code> ({top.get('verify_delay_ms')} мс)")
+        if ai_list:
+            top = ai_list[0]
+            summary_lines.append(f"• auto_ai: <code>{html.escape(str(top.get('scheme')))}://{html.escape(str(top.get('server')))}:{top.get('server_port')}</code> ({top.get('verify_delay_ms')} мс)")
+        summary_lines.append("\n♻️ Перезапускаю <code>sing-box</code> и бота через прокси...")
+
+        safe_edit_message(
+            chat_id,
+            message_id,
+            "\n".join(summary_lines),
+            parse_mode='HTML',
+        )
+        _spawn_detached_shell(f"sleep 1 && {TG_PROXY_DIR}/stop.sh >/dev/null 2>&1; {TG_PROXY_DIR}/start-bot.sh >/dev/null 2>&1")
+    except Exception as e:
+        safe_edit_message(
+            chat_id,
+            message_id,
+            f"❌ <b>Ошибка select_proxies.py:</b> <code>{html.escape(str(e))}</code>",
+            parse_mode='HTML',
+            reply_markup=_build_proxy_keyboard(),
+        )
+    finally:
+        with _PROXY_JOB_LOCK:
+            _PROXY_JOB_ACTIVE["name"] = None
+
+
+def _run_proxy_update_worker(chat_id: int, message_id: int):
+    try:
+        proc = subprocess.run(
+            ["python3", "run_check.py", "--singbox-path", os.path.join(TG_PROXY_DIR, "bin", "sing-box")],
+            cwd=TG_PROXY_DIR,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        tail = "\n".join(((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()[-15:])
+        count = _count_working_proxies()
+        if proc.returncode == 0:
+            text = (
+                f"✅ <b>Список прокси обновлён</b>\n"
+                f"Рабочих прокси в файле: <b>{count}</b>\n\n"
+                f"<pre>{html.escape(tail[-1500:])}</pre>\n\n"
+                f"Нажмите <b>🔁 Переключить прокси</b>, чтобы выбрать лучшие и применить."
+            )
+        else:
+            text = (
+                f"❌ <b>Ошибка run_check.py</b> (rc={proc.returncode})\n"
+                f"<pre>{html.escape(tail[-1500:])}</pre>"
+            )
+        safe_edit_message(chat_id, message_id, text, parse_mode='HTML', reply_markup=_build_proxy_keyboard())
+    except Exception as e:
+        safe_edit_message(
+            chat_id,
+            message_id,
+            f"❌ <b>Ошибка обновления прокси:</b> <code>{html.escape(str(e))}</code>",
+            parse_mode='HTML',
+            reply_markup=_build_proxy_keyboard(),
+        )
+    finally:
+        with _PROXY_JOB_LOCK:
+            _PROXY_JOB_ACTIVE["name"] = None
+
+
+def _run_proxy_check_ip_worker(chat_id: int, message_id: int):
+    lines = ["🌐 <b>Проверка IP и маршрутов прокси</b>\n"]
+    pid = _get_singbox_pid()
+    port_ok = _is_proxy_port_open()
+    bot_proxy = _bot_uses_proxy()
+    endpoints = _get_configured_proxy_endpoints()
+    lines.append(f"• sing-box: {'🟢 PID ' + str(pid) if pid else '🔴 остановлен'} · порт 11808: {'открыт' if port_ok else 'закрыт'}")
+    lines.append(f"• Бот через прокси: {_format_bot_proxy_line(bot_proxy, endpoints)}")
+
+    try:
+        r_direct = requests.get("https://api.ipify.org", proxies={"http": None, "https": None}, timeout=6)
+        direct_ip = r_direct.text.strip()[:64] if r_direct.ok else f"HTTP {r_direct.status_code}"
+    except Exception as e:
+        direct_ip = f"ошибка ({type(e).__name__})"
+    lines.append(f"• IP сервера (direct): <code>{html.escape(direct_ip)}</code>")
+
+    if port_ok:
+        proxies = {"http": TG_PROXY_URL, "https": TG_PROXY_URL}
+        try:
+            r_tg = requests.get("https://api.telegram.org/", proxies=proxies, timeout=8)
+            tg_code = f"HTTP {r_tg.status_code}"
+        except Exception as e:
+            tg_code = f"ошибка ({type(e).__name__})"
+        lines.append(f"• Telegram через 11808: <b>{html.escape(tg_code)}</b>")
+
+        api_key = get_api_key_by_num(CURRENT_KEY_NUM) or API_KEY_1
+        if api_key:
+            try:
+                r_ai = requests.get(
+                    f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}&pageSize=1",
+                    proxies=proxies,
+                    timeout=8,
+                )
+                ai_code = f"HTTP {r_ai.status_code}"
+            except Exception as e:
+                ai_code = f"ошибка ({type(e).__name__})"
+            lines.append(f"• Google AI через 11808: <b>{html.escape(ai_code)}</b>")
+
+        endpoints = _get_configured_proxy_endpoints()
+        if endpoints.get("tg_active"):
+            src = "лог" if endpoints.get("tg_from_log") else "config.json"
+            lines.append(f"• Активный TG ({src}): <code>{html.escape(endpoints['tg_active'])}</code>")
+        if endpoints.get("ai_active"):
+            src = "лог" if endpoints.get("ai_from_log") else "config.json"
+            lines.append(f"• Активный AI ({src}): <code>{html.escape(endpoints['ai_active'])}</code>")
+
+        tg_pool = endpoints.get("tg_pool") or []
+        ai_pool = endpoints.get("ai_pool") or []
+        if tg_pool:
+            lines.append("• Пул auto_tg: " + ", ".join(f"<code>{html.escape(x)}</code>" for x in tg_pool[:3]))
+        if ai_pool:
+            lines.append("• Пул auto_ai: " + ", ".join(f"<code>{html.escape(x)}</code>" for x in ai_pool[:3]))
+        lines.append("\nℹ️ По правилам <code>config.json</code> <code>api.ipify.org</code> идёт напрямую (<code>direct</code>), поэтому IP прокси берутся из <code>singbox.log</code>, а при отсутствии — из <code>config.json</code>.")
+    else:
+        lines.append("\n⚠️ Порт 11808 закрыт — прокси не запущен.")
+
+    safe_edit_message(chat_id, message_id, "\n".join(lines), parse_mode='HTML', reply_markup=_build_proxy_keyboard())
+
+
+def _safe_answer_callback(call_id, text=None, show_alert=False):
+    try:
+        bot.answer_callback_query(call_id, text, show_alert=show_alert)
+    except Exception as e:
+        print(f"[Proxy] Не удалось ответить на callback: {type(e).__name__}")
+
+
+@bot.message_handler(commands=['proxy'])
+def proxy_cmd(message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+
+    log_admin_action(message.from_user.id, "Команда /proxy")
+    text = _format_proxy_status_text()
+    markup = _build_proxy_keyboard()
+    for attempt in range(3):
+        try:
+            bot.reply_to(message, text, parse_mode='HTML', reply_markup=markup)
+            return
+        except Exception as e:
+            print(f"[Proxy] Ошибка отправки /proxy (попытка {attempt + 1}/3): {type(e).__name__}: {e}")
+            time.sleep(0.6)
+
+
+@bot.message_handler(commands=['panel', 'dashboard'])
+def panel_cmd(message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+
+    log_admin_action(message.from_user.id, "Команда /panel")
+    url = sync_miniapp_menu_button(force=True, notify_on_change=False)
+    if not url:
+        bot.reply_to(
+            message,
+            "⚠️ Не удалось получить URL Cloudflare Tunnel (`127.0.0.1:20241`). Проверьте статус `cloudflared`."
+        )
+        return
+
+    bot.reply_to(
+        message,
+        "🖥 <b>Панель управления сервером</b>\n"
+        "Постоянная клавиатура обновлена: используйте кнопку <b>🖥 Панель</b> внизу для запуска Mini App или <b>📋 Команды</b> для списка команд.",
+        parse_mode='HTML',
+        reply_markup=get_persistent_panel_keyboard(url, admin_id=message.from_user.id),
+    )
 
 
 @bot.message_handler(commands=['status'])
@@ -1782,7 +3328,65 @@ def change_model(message):
     if message.from_user.id not in ADMIN_IDS:
         return
 
-    bot.reply_to(message, "Выберите модель:", reply_markup=get_models_keyboard())
+    bot.reply_to(message, "Выберите модель:", reply_markup=get_models_keyboard(chat_id=message.chat.id))
+
+
+@bot.message_handler(commands=['agy'])
+def agy_cmd(message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+
+    raw_text = (message.text or message.caption or "").strip()
+    parts = raw_text.split(None, 1)
+    direct_prompt = parts[1].strip() if len(parts) > 1 else ""
+
+    if direct_prompt or getattr(message, "photo", None):
+        if direct_prompt.lower() in ("new", "reset", "clear", "сброс") and not getattr(message, "photo", None):
+            LOCAL_AGY_SESSIONS.pop(message.chat.id, None)
+            bot.reply_to(message, "🧹 Контекст прямой сессии /agy сброшен.")
+            return
+
+        temp_photo_path = None
+        try:
+            if getattr(message, "photo", None):
+                os.makedirs("/app/downloads/temp", exist_ok=True)
+                file_info = bot.get_file(message.photo[-1].file_id)
+                downloaded = bot.download_file(file_info.file_path)
+                temp_photo_path = f"/app/downloads/temp/agy_photo_{message.chat.id}_{int(time.time())}.jpg"
+                with open(temp_photo_path, "wb") as f:
+                    f.write(downloaded)
+                base_q = direct_prompt or "Проанализируй это изображение."
+                direct_prompt = f"{base_q}\n\n[Приложенное изображение для анализа: {temp_photo_path}]"
+
+            run_direct_agy_interaction(message.chat.id, direct_prompt)
+        finally:
+            if temp_photo_path and os.path.exists(temp_photo_path):
+                try:
+                    os.remove(temp_photo_path)
+                except OSError:
+                    pass
+        return
+
+    wait_msg = bot.reply_to(message, "⏳ Загружаю список моделей agy и сторонних провайдеров...")
+    providers = fetch_agy_catalog(force=False)
+    if not providers:
+        safe_edit_message(
+            message.chat.id,
+            wait_msg.message_id,
+            "❌ Не удалось получить список моделей ни от <code>agy</code>, ни от <code>opencode</code>.",
+            parse_mode='HTML'
+        )
+        return
+
+    summary = format_agy_current_summary(message.chat.id)
+    markup = build_agy_providers_keyboard(providers)
+    safe_edit_message(
+        message.chat.id,
+        wait_msg.message_id,
+        f"🪐 <b>Настройка локального агента agy</b>\n\n{summary}\n\nВыберите провайдера:",
+        parse_mode='HTML',
+        reply_markup=markup
+    )
 
 
 @bot.message_handler(commands=['reload'])
@@ -1858,8 +3462,17 @@ def clear_cmd(message):
     if message.from_user.id not in ADMIN_IDS:
         return
 
+    had_local_agy = LOCAL_AGY_SESSIONS.pop(message.chat.id, None) is not None
+
     if not CURRENT_MODEL:
-        bot.reply_to(message, "⚠️ Модель еще не выбрана. Память пуста.")
+        if had_local_agy:
+            bot.reply_to(message, "🧹 Контекст прямой сессии /agy сброшен.")
+        else:
+            bot.reply_to(message, "⚠️ Модель еще не выбрана. Память пуста.")
+        return
+
+    if is_local_agy_model_name(CURRENT_MODEL):
+        bot.reply_to(message, "🧹 Контекст локального агента agy сброшен.")
         return
 
     if is_antigravity_model_name(CURRENT_MODEL):
@@ -1897,8 +3510,9 @@ def list_tasks_cmd(message):
     msg_text = "📋 <b>Ваши активные задачи:</b>\n\n"
 
     for t in tasks:
+        lock_mark = " 🔒" if t.get("protected") else ""
         msg_text += (
-            f"ID: <code>{t['id']}</code>\n"
+            f"ID: <code>{t['id']}</code>{lock_mark}\n"
             f"CRON: <code>{t['cron']}</code>\n"
             f"Модель: {t['model'].replace('models/', '')}\n"
             f"Задача: <i>{t['prompt']}</i>\n\n"
@@ -1966,7 +3580,13 @@ def task_cmd(message):
     try:
         now_str = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M:%S PT")
 
-        if is_antigravity_model_name(CURRENT_MODEL):
+        if is_local_agy_model_name(CURRENT_MODEL):
+            tools_hint = (
+                "This task will be executed by a local CLI agent (agy/OpenCode) inside the container with full shell and file tools. "
+                "Do NOT mention Gemini-only bot function names like `delete_scheduled_task_tool`. "
+                "If the task needs persistent state between runs, instruct it to use `/app/downloads/tasks/state_<task_id>.txt`. "
+            )
+        elif is_antigravity_model_name(CURRENT_MODEL):
             tools_hint = (
                 "This model has NO local bot tools. "
                 "Do NOT mention execute_bash, delete_scheduled_task_tool, or any local bot tools. "
@@ -1994,7 +3614,9 @@ def task_cmd(message):
         )
 
         # Выполняем анализ и создание задачи той моделью, которая активна в данный момент
-        if is_antigravity_model_name(CURRENT_MODEL):
+        if is_local_agy_model_name(CURRENT_MODEL):
+            raw_text = _run_local_agy_oneshot(message.chat.id, parse_prompt)
+        elif is_antigravity_model_name(CURRENT_MODEL):
             if genai_new is None:
                 raise Exception("Не установлен пакет google-genai для Antigravity.")
             
@@ -2214,7 +3836,9 @@ def parse_and_route_response(
         response_text = response.text or ""
 
         bash_match = re.search(r'<BASH>(.*?)</BASH>', response_text, re.DOTALL | re.IGNORECASE)
+        agy_match = re.search(r'<AGY>(.*?)</AGY>', response_text, re.DOTALL | re.IGNORECASE)
         search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', response_text, re.DOTALL | re.IGNORECASE)
+        browser_match = re.search(r'<BROWSER>(.*?)</BROWSER>', response_text, re.DOTALL | re.IGNORECASE)
         dl_match = re.search(r'<DOWNLOAD>(.*?)</DOWNLOAD>', response_text, re.DOTALL | re.IGNORECASE)
         file_match = re.search(r'<FILE>(.*?)</FILE>', response_text, re.DOTALL | re.IGNORECASE)
         sleep_match = re.search(r'<SLEEP>(.*?)</SLEEP>', response_text, re.DOTALL | re.IGNORECASE)
@@ -2227,6 +3851,14 @@ def parse_and_route_response(
                 "disp_name": "Команда BASH",
                 "disp_val": bash_match.group(1).strip()
             }
+        elif agy_match:
+            action = {
+                "type": "react",
+                "name": "local_agy",
+                "val": agy_match.group(1).strip(),
+                "disp_name": "Локальный Antigravity (agy)",
+                "disp_val": agy_match.group(1).strip()
+            }
         elif search_match:
             action = {
                 "type": "react",
@@ -2234,6 +3866,14 @@ def parse_and_route_response(
                 "val": search_match.group(1).strip(),
                 "disp_name": "Поиск в сети",
                 "disp_val": search_match.group(1).strip()
+            }
+        elif browser_match:
+            action = {
+                "type": "react",
+                "name": "browser",
+                "val": browser_match.group(1).strip(),
+                "disp_name": "Браузер (PinchTab)",
+                "disp_val": browser_match.group(1).strip()
             }
         elif dl_match:
             action = {
@@ -2278,8 +3918,12 @@ def parse_and_route_response(
 
                 if fn_name == "execute_bash":
                     disp_name, disp_val = "Команда BASH", fn_args.get("command", "")
+                elif fn_name == "agy":
+                    disp_name, disp_val = "Локальный Antigravity (agy)", fn_args.get("prompt", "")
                 elif fn_name == "search_web_tool":
                     disp_name, disp_val = "Поиск в сети", fn_args.get("query", "")
+                elif fn_name == "browser_tool":
+                    disp_name, disp_val = "Браузер (PinchTab)", f"{fn_args.get('action', 'read')} {fn_args.get('url', '')} {fn_args.get('target', '')}".strip()
                 elif fn_name == "download_file_tool":
                     disp_name, disp_val = "Скачивание файла", fn_args.get("url", "")
                 elif fn_name == "send_file_to_telegram":
@@ -2419,8 +4063,25 @@ def execute_pending_action(agent, chat_id, action, is_background=False, model_na
     elif action["type"] == "react":
         if action["name"] == "bash":
             res = execute_bash(action["val"])
+        elif action["name"] == "local_agy":
+            res = agy(action["val"])
         elif action["name"] == "search":
             res = search_web_tool(action["val"])
+        elif action["name"] == "browser":
+            raw_b = action["val"].strip()
+            if raw_b.startswith("{"):
+                try:
+                    b_args = json.loads(raw_b)
+                    res = browser_tool(
+                        action=b_args.get("action", "read"),
+                        url=b_args.get("url", ""),
+                        target=b_args.get("target", ""),
+                        text=b_args.get("text", ""),
+                    )
+                except Exception:
+                    res = browser_tool(action="read", url=raw_b)
+            else:
+                res = browser_tool(action="read", url=raw_b)
         elif action["name"] == "download":
             res = download_file_tool(action["val"])
         elif action["name"] == "file":
@@ -2434,8 +4095,17 @@ def execute_pending_action(agent, chat_id, action, is_background=False, model_na
 
         if fn_name == "execute_bash":
             res = execute_bash(args.get("command", ""))
+        elif fn_name == "agy":
+            res = agy(args.get("prompt", ""))
         elif fn_name == "search_web_tool":
             res = search_web_tool(args.get("query", ""))
+        elif fn_name == "browser_tool":
+            res = browser_tool(
+                action=args.get("action", "read"),
+                url=args.get("url", ""),
+                target=args.get("target", ""),
+                text=args.get("text", ""),
+            )
         elif fn_name == "download_file_tool":
             res = download_file_tool(args.get("url", ""))
         elif fn_name == "send_file_to_telegram":
@@ -2541,9 +4211,222 @@ def handle_query(call):
 
     data = call.data
 
+    if data == "proxy_close":
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        _safe_answer_callback(call.id)
+        return
+
+    if data == "proxy_enable":
+        _safe_answer_callback(call.id, "Включаю прокси...")
+        log_admin_action(call.from_user.id, "Прокси: включить (start-bot.sh)")
+        safe_edit_message(
+            call.message.chat.id,
+            call.message.message_id,
+            "▶️ <b>Включаю прокси…</b>\nЗапускаю <code>sing-box</code> и перезапускаю бота через <code>127.0.0.1:11808</code>.",
+            parse_mode='HTML',
+        )
+        _spawn_detached_shell(f"sleep 1 && {TG_PROXY_DIR}/start-bot.sh >/dev/null 2>&1")
+        return
+
+    if data == "proxy_disable":
+        _safe_answer_callback(call.id, "Отключаю прокси...")
+        log_admin_action(call.from_user.id, "Прокси: отключить (stop.sh)")
+        safe_edit_message(
+            call.message.chat.id,
+            call.message.message_id,
+            "⏹ <b>Отключаю прокси…</b>\nОстанавливаю <code>sing-box</code> и перезапускаю бота напрямую.",
+            parse_mode='HTML',
+        )
+        _spawn_detached_shell(
+            f"sleep 1 && {TG_PROXY_DIR}/stop.sh >/dev/null 2>&1; "
+            f"env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy -u NO_PROXY -u no_proxy "
+            f"/root/python-docker-test/start.sh restart >/dev/null 2>&1"
+        )
+        return
+
+    if data == "proxy_switch":
+        with _PROXY_JOB_LOCK:
+            if _PROXY_JOB_ACTIVE["name"]:
+                _safe_answer_callback(call.id, f"Уже выполняется: {_PROXY_JOB_ACTIVE['name']}", show_alert=True)
+                return
+            _PROXY_JOB_ACTIVE["name"] = "Переключение прокси (select_proxies.py)"
+        _safe_answer_callback(call.id, "Подбираю лучшие прокси...")
+        log_admin_action(call.from_user.id, "Прокси: переключить (select_proxies.py)")
+        safe_edit_message(
+            call.message.chat.id,
+            call.message.message_id,
+            "🔁 <b>Подбираю лучшие прокси…</b>\nЗапущен <code>select_proxies.py</code> (~30 секунд). Бот пока остаётся онлайн.",
+            parse_mode='HTML',
+        )
+        threading.Thread(
+            target=_run_proxy_switch_worker,
+            args=(call.message.chat.id, call.message.message_id),
+            daemon=True,
+        ).start()
+        return
+
+    if data == "proxy_update":
+        with _PROXY_JOB_LOCK:
+            if _PROXY_JOB_ACTIVE["name"]:
+                _safe_answer_callback(call.id, f"Уже выполняется: {_PROXY_JOB_ACTIVE['name']}", show_alert=True)
+                return
+            _PROXY_JOB_ACTIVE["name"] = "Обновление списка прокси (run_check.py)"
+        _safe_answer_callback(call.id, "Обновляю список прокси...")
+        log_admin_action(call.from_user.id, "Прокси: обновить список (run_check.py)")
+        safe_edit_message(
+            call.message.chat.id,
+            call.message.message_id,
+            "🔄 <b>Обновляю список прокси…</b>\nЗапущен <code>run_check.py</code>. По завершении пришлю итог.",
+            parse_mode='HTML',
+        )
+        threading.Thread(
+            target=_run_proxy_update_worker,
+            args=(call.message.chat.id, call.message.message_id),
+            daemon=True,
+        ).start()
+        return
+
+    if data == "proxy_check_ip":
+        _safe_answer_callback(call.id, "Проверяю IP и маршруты...")
+        log_admin_action(call.from_user.id, "Прокси: проверка IP")
+        safe_edit_message(
+            call.message.chat.id,
+            call.message.message_id,
+            "🌐 <b>Проверяю IP и маршруты прокси…</b>",
+            parse_mode='HTML',
+        )
+        threading.Thread(
+            target=_run_proxy_check_ip_worker,
+            args=(call.message.chat.id, call.message.message_id),
+            daemon=True,
+        ).start()
+        return
+
+    if data == "agy_close":
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        bot.answer_callback_query(call.id)
+        return
+
+    if data in ("agy_back", "agy_refresh"):
+        force_refresh = data == "agy_refresh"
+        if force_refresh:
+            bot.answer_callback_query(call.id, "Обновляю список моделей...")
+        else:
+            bot.answer_callback_query(call.id)
+
+        providers = fetch_agy_catalog(force=force_refresh)
+        if not providers:
+            safe_edit_message(
+                call.message.chat.id,
+                call.message.message_id,
+                "❌ Не удалось получить список моделей.",
+                parse_mode='HTML'
+            )
+            return
+
+        summary = format_agy_current_summary(call.message.chat.id)
+        markup = build_agy_providers_keyboard(providers)
+        safe_edit_message(
+            call.message.chat.id,
+            call.message.message_id,
+            f"🪐 <b>Настройка локального агента agy</b>\n\n{summary}\n\nВыберите провайдера:",
+            parse_mode='HTML',
+            reply_markup=markup
+        )
+        return
+
+    if data.startswith("agyp_"):
+        parts = data.split("_")
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            pidx, page = int(parts[1]), int(parts[2])
+            providers = fetch_agy_catalog(force=False)
+            if pidx < len(providers):
+                markup, cur_page, total_pages = build_agy_models_keyboard(providers, pidx, page)
+                pname = providers[pidx]["name"]
+                safe_edit_message(
+                    call.message.chat.id,
+                    call.message.message_id,
+                    f"<b>{html.escape(pname)}</b>\nСтраница {cur_page + 1}/{total_pages}. Выберите модель:",
+                    parse_mode='HTML',
+                    reply_markup=markup
+                )
+        bot.answer_callback_query(call.id)
+        return
+
+    if data.startswith("agym_"):
+        parts = data.split("_")
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            pidx, midx = int(parts[1]), int(parts[2])
+            providers = fetch_agy_catalog(force=False)
+            if pidx < len(providers) and midx < len(providers[pidx]["models"]):
+                provider = providers[pidx]
+                model = provider["models"][midx]
+                bot.answer_callback_query(call.id, "Проверяю доступные эфорты...")
+                markup = build_agy_efforts_keyboard(providers, pidx, midx)
+                safe_edit_message(
+                    call.message.chat.id,
+                    call.message.message_id,
+                    f"<b>Провайдер:</b> {html.escape(provider['name'])}\n"
+                    f"<b>Модель:</b> <code>{html.escape(model['label'])}</code>\n\n"
+                    f"Выберите доступный <b>effort</b>:",
+                    parse_mode='HTML',
+                    reply_markup=markup
+                )
+                return
+        bot.answer_callback_query(call.id)
+        return
+
+    if data.startswith("agye_"):
+        parts = data.split("_", 3)
+        if len(parts) == 4 and parts[1].isdigit() and parts[2].isdigit():
+            pidx, midx, effort = int(parts[1]), int(parts[2]), parts[3]
+            providers = fetch_agy_catalog(force=False)
+            if pidx < len(providers) and midx < len(providers[pidx]["models"]):
+                provider = providers[pidx]
+                model = provider["models"][midx]
+                variant_id = model.get("variant_ids", {}).get(effort, model["id"])
+                AGY_SETTINGS[str(call.message.chat.id)] = {
+                    "backend": provider["backend"],
+                    "provider": provider["name"],
+                    "model": model["id"],
+                    "variant_id": variant_id,
+                    "label": model["label"],
+                    "effort": effort,
+                }
+                LOCAL_AGY_SESSIONS.pop(call.message.chat.id, None)
+                save_agy_settings()
+
+                effort_str = "по умолчанию" if effort == "default" else effort
+                safe_edit_message(
+                    call.message.chat.id,
+                    call.message.message_id,
+                    f"✅ <b>Модель для инструмента agy сохранена!</b>\n\n"
+                    f"<b>Провайдер:</b> {html.escape(provider['name'])}\n"
+                    f"<b>Модель:</b> <code>{html.escape(model['label'])}</code>\n"
+                    f"<b>Effort:</b> <code>{html.escape(effort_str)}</code>\n\n"
+                    f"Пишите <code>/agy ваш_запрос</code> (напрямую без Gemini) или в режиме <i>Админ</i>: <code>через agy ...</code>",
+                    parse_mode='HTML'
+                )
+                bot.answer_callback_query(call.id, "Сохранено!")
+                return
+        bot.answer_callback_query(call.id)
+        return
+
     if data.startswith("abort_"):
         target_chat_id = int(data.replace("abort_", ""))
         ABORT_FLAGS[target_chat_id] = True
+        active_proc = ACTIVE_LOCAL_AGY_PROCS.get(target_chat_id)
+        if active_proc is not None and active_proc.poll() is None:
+            try:
+                os.killpg(active_proc.pid, signal.SIGTERM)
+            except Exception:
+                pass
 
         try:
             bot.edit_message_text(
@@ -2669,6 +4552,8 @@ def handle_query(call):
                 bash_commands.append(act_val)
             elif act_type == "search":
                 log_text += f"🌐 <b>Поиск:</b> <i>{html.escape(act_val)}</i>\n"
+            elif act_type == "browser":
+                log_text += f"🧭 <b>Браузер:</b> <i>{html.escape(act_val)}</i>\n"
             elif act_type == "download":
                 log_text += f"⬇️ <b>Скачан файл:</b> <i>{html.escape(act_val)}</i>\n"
             elif act_type == "file":
@@ -2683,6 +4568,8 @@ def handle_query(call):
                 log_text += f"🎙 <b>Синтез речи:</b> <i>{html.escape(act_val)}</i>\n"
             elif act_type == "antigravity":
                 log_text += f"🪐 <b>Antigravity:</b> <i>{html.escape(str(act_val))}</i>\n"
+            elif act_type == "local_agy":
+                log_text += f"🤖 <b>Local Antigravity (agy):</b> <i>{html.escape(str(act_val))}</i>\n"
 
         if bash_commands:
             bash_str = "\n".join(bash_commands)
@@ -2733,7 +4620,7 @@ def handle_query(call):
             call.message.chat.id,
             call.message.message_id,
             "Выберите модель:",
-            reply_markup=get_models_keyboard(show_all=True)
+            reply_markup=get_models_keyboard(show_all=True, chat_id=call.message.chat.id)
         )
         return
 
@@ -2862,6 +4749,20 @@ def handle_query(call):
                 call.message.chat.id,
                 f"Выбрана TTS-модель <b>{clean_name}</b>.\nВыберите формат аудио:",
                 reply_markup=markup,
+                parse_mode='HTML'
+            )
+
+        elif is_local_agy_model_name(CURRENT_MODEL):
+            MODEL_ROLE[call.message.chat.id] = "admin"
+            MODEL_MODE[call.message.chat.id] = "auto"
+
+            init_models(CURRENT_MODEL, role="admin", mode="auto")
+
+            agy_label = format_local_agy_short_label(call.message.chat.id)
+            bot.send_message(
+                call.message.chat.id,
+                f"✅ Выбран локальный агент <b>{html.escape(agy_label)}</b> (из /agy).\n"
+                f"Работает в режиме агента (чат, <code>#совет</code>, <code>!команда</code>, <code>/task</code>).",
                 parse_mode='HTML'
             )
 
@@ -3208,8 +5109,12 @@ def handle_message(message):
 
     text = (message.text or message.caption or "").strip()
 
+    if text == "📋 Команды":
+        send_help(message)
+        return
+
     if text.startswith('/'):
-        cmd = text.split()[0].lower()
+        cmd = text.split()[0].lower().split('@')[0]
 
         if cmd == '/voice':
             voice_mode_cmd(message)
@@ -3219,6 +5124,8 @@ def handle_message(message):
             clear_cmd(message)
         elif cmd == '/gemini':
             change_model(message)
+        elif cmd == '/agy':
+            agy_cmd(message)
         elif cmd == '/changekey':
             change_key_cmd(message)
         elif cmd == '/status':
@@ -3233,6 +5140,10 @@ def handle_message(message):
             list_tasks_cmd(message)
         elif cmd == '/deltask':
             del_task_cmd(message)
+        elif cmd in ('/panel', '/dashboard'):
+            panel_cmd(message)
+        elif cmd == '/proxy':
+            proxy_cmd(message)
         elif cmd == '/start':
             send_welcome(message)
         else:
@@ -3244,7 +5155,7 @@ def handle_message(message):
         bot.reply_to(
             message,
             "⚠️ Сначала выберите модель (/gemini)",
-            reply_markup=get_models_keyboard()
+            reply_markup=get_models_keyboard(chat_id=message.chat.id)
         )
         return
 
@@ -3268,10 +5179,11 @@ def handle_message(message):
     clean_model_name = CURRENT_MODEL.replace('models/', '')
     is_gemma = "gemma" in clean_model_name.lower()
     is_antigravity = "antigravity" in clean_model_name.lower()
+    is_local_agy = is_local_agy_model_name(CURRENT_MODEL)
 
     role = MODEL_ROLE.get(message.chat.id, "admin")
 
-    if is_antigravity:
+    if is_antigravity or is_local_agy:
         MODEL_ROLE[message.chat.id] = "admin"
         if not MODEL_MODE.get(message.chat.id):
             MODEL_MODE[message.chat.id] = "auto"
@@ -3279,6 +5191,64 @@ def handle_message(message):
 
     is_voice = message.content_type == 'voice'
     is_photo = message.content_type == 'photo'
+
+    if is_local_agy:
+        ACTION_LOGS[message.chat.id] = []
+        TURN_STATS[message.chat.id] = {"rpd": 0, "tpm": 0}
+        CONSECUTIVE_SLEEPS[message.chat.id] = 0
+        STATUS_MSG.pop(message.chat.id, None)
+
+        if not is_voice and not is_photo and text.startswith('!'):
+            cmd = text[1:].strip()
+            bot.send_message(
+                message.chat.id,
+                f"⚡ Выполняю напрямую:\n<code>{html.escape(cmd)}</code>",
+                parse_mode='HTML'
+            )
+            result = execute_bash(cmd)
+            send_long_text(message.chat.id, result, is_code=True)
+            return
+
+        if not is_voice and not is_photo and text.startswith('#'):
+            advisor_cmd = text[1:].strip()
+            run_direct_agy_interaction(
+                message.chat.id,
+                f"Ты советник. Дай краткий полезный ответ или команду.\n\n{advisor_cmd}",
+                use_session=False,
+            )
+            return
+
+        if is_voice:
+            bot.send_message(
+                message.chat.id,
+                "⚠️ Локальный агент agy пока не поддерживает аудио-ввод. Отправьте текст или изображение."
+            )
+            return
+
+        if is_photo:
+            temp_photo_path = None
+            try:
+                os.makedirs("/app/downloads/temp", exist_ok=True)
+                file_info = bot.get_file(message.photo[-1].file_id)
+                downloaded = bot.download_file(file_info.file_path)
+                temp_photo_path = f"/app/downloads/temp/agy_photo_{message.chat.id}_{message.message_id}.jpg"
+                with open(temp_photo_path, "wb") as f:
+                    f.write(downloaded)
+                base_q = text or "Проанализируй это изображение."
+                photo_prompt = f"{base_q}\n\n[Приложенное изображение для анализа: {temp_photo_path}]"
+                run_direct_agy_interaction(message.chat.id, photo_prompt)
+            except Exception as e:
+                bot.send_message(message.chat.id, f"❌ Ошибка обработки фото: {e}")
+            finally:
+                if temp_photo_path and os.path.exists(temp_photo_path):
+                    try:
+                        os.remove(temp_photo_path)
+                    except OSError:
+                        pass
+            return
+
+        run_direct_agy_interaction(message.chat.id, text)
+        return
 
     if is_antigravity:
         ACTION_LOGS[message.chat.id] = []
@@ -3672,7 +5642,186 @@ def handle_message(message):
         handle_api_error(e, message.chat.id, msg_first.message_id, clean_model_name)
 
 
+def init_default_model():
+    """Initialize default model, admin role, and execution mode on bot startup."""
+    global CURRENT_MODEL, MODEL_ROLE, MODEL_MODE
+
+    CURRENT_MODEL = DEFAULT_MODEL
+    for admin_id in ADMIN_IDS:
+        MODEL_ROLE[admin_id] = DEFAULT_ROLE
+        MODEL_MODE[admin_id] = DEFAULT_MODE
+    init_models(CURRENT_MODEL, role=DEFAULT_ROLE, mode=DEFAULT_MODE)
+
+
+_LAST_MINIAPP_URL = None
+
+
+def get_persistent_panel_keyboard(url: str | None = None, admin_id: int | None = None) -> ReplyKeyboardMarkup:
+    """Build persistent 2-button ReplyKeyboardMarkup: commands button + Mini App WebApp button."""
+    target_url = url or _LAST_MINIAPP_URL or panel_server.get_quicktunnel_url()
+    markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, row_width=2)
+    btn_commands = KeyboardButton(text="📋 Команды")
+    if target_url:
+        if admin_id and TG_TOKEN:
+            sep = "&" if "?" in target_url else "?"
+            target_url = f"{target_url}{sep}k={panel_server.create_kb_token(admin_id, TG_TOKEN)}"
+        btn_panel = KeyboardButton(text="🖥 Панель", web_app=WebAppInfo(url=target_url))
+    else:
+        btn_panel = KeyboardButton(text="/panel")
+    markup.add(btn_commands, btn_panel)
+    return markup
+
+
+def restore_commands_menu_button():
+    """Restore native Telegram BotFather commands menu button without overriding BotFather commands."""
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            bot.set_chat_menu_button(chat_id=admin_id, menu_button=MenuButtonCommands(type="commands"))
+        except Exception as e:
+            print(f"[MiniApp] Не удалось восстановить кнопку команд для {admin_id}: {e}")
+
+
+def sync_miniapp_menu_button(force: bool = False, notify_on_change: bool = True) -> str | None:
+    """Fetch current Quick Tunnel URL and update persistent ReplyKeyboardMarkup when it changes."""
+    global _LAST_MINIAPP_URL
+    url = panel_server.get_quicktunnel_url()
+    if not url:
+        return None
+    changed = url != _LAST_MINIAPP_URL
+    if force or changed:
+        prev_url = _LAST_MINIAPP_URL
+        _LAST_MINIAPP_URL = url
+        print(f"[MiniApp] URL панели: {url}")
+        if notify_on_change and prev_url is not None and changed:
+            for admin_id in sorted(ADMIN_IDS):
+                try:
+                    bot.send_message(
+                        admin_id,
+                        "🔄 <b>URL туннеля обновился</b> — кнопка <b>🖥 Панель</b> актуализирована.",
+                        parse_mode='HTML',
+                        reply_markup=get_persistent_panel_keyboard(url, admin_id=admin_id),
+                    )
+                except Exception as e:
+                    print(f"[MiniApp] Не удалось обновить клавиатуру для {admin_id}: {e}")
+    return url
+
+
+def _miniapp_tunnel_watcher():
+    """Periodically sync Telegram WebApp button if cloudflared Quick Tunnel URL changes."""
+    for delay in (3, 5, 10, 15):
+        sync_miniapp_menu_button()
+        time.sleep(delay)
+    while True:
+        try:
+            sync_miniapp_menu_button()
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+def _panel_get_bot_info() -> dict:
+    first_admin = min(ADMIN_IDS) if ADMIN_IDS else None
+    if CURRENT_MODEL and is_local_agy_model_name(CURRENT_MODEL):
+        clean_name = f"{LOCAL_AGY_MODEL_ID} ({format_local_agy_short_label(first_admin)})"
+    else:
+        clean_name = CURRENT_MODEL.replace('models/', '') if CURRENT_MODEL else "не выбрана"
+    models_list = [LOCAL_AGY_MODEL_ID] + [m for m in AVAILABLE_MODELS if not is_local_agy_model_name(m)]
+    return {
+        "model": clean_name,
+        "role": MODEL_ROLE.get(first_admin, DEFAULT_ROLE) if first_admin else DEFAULT_ROLE,
+        "mode": MODEL_MODE.get(first_admin, DEFAULT_MODE) if first_admin else DEFAULT_MODE,
+        "key_num": CURRENT_KEY_NUM,
+        "admins_count": len(ADMIN_IDS),
+        "models": models_list,
+    }
+
+
+def _panel_get_tasks() -> list:
+    try:
+        if os.path.exists(task.TASKS_FILE):
+            with open(task.TASKS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        pass
+    return []
+
+
+def _panel_delete_task(task_id: str) -> bool:
+    for t in _panel_get_tasks():
+        if t.get("id") == task_id:
+            return task.delete_task(t.get("chat_id"), task_id, deleted_by="MiniApp")
+    return False
+
+
+def _panel_update_task(task_id: str, cron_expr: str, prompt: str, model: str, protected=None):
+    for t in _panel_get_tasks():
+        if t.get("id") == task_id:
+            return task.update_task(
+                t.get("chat_id"),
+                task_id,
+                cron_expr,
+                prompt,
+                model,
+                updated_by="MiniApp",
+                protected=protected,
+            )
+    return None, "Задача не найдена"
+
+
+def send_startup_notification():
+    """Notify admins on Telegram that the bot started and pin the 2-button persistent keyboard."""
+    clean_name = CURRENT_MODEL.replace('models/', '') if CURRENT_MODEL else "не выбрана"
+    role_text = "Админ" if DEFAULT_ROLE == "admin" else DEFAULT_ROLE
+    mode_text = "АВТО" if DEFAULT_MODE == "auto" else "ПОЛУАВТОМАТ"
+    msg_text = (
+        f"🤖 <b>Бот запущен</b>\n"
+        f"Модель по умолчанию: <b>{html.escape(clean_name)}</b>\n"
+        f"Режим: <b>{role_text} -> {mode_text}</b>"
+    )
+    restore_commands_menu_button()
+    panel_url = sync_miniapp_menu_button(force=True, notify_on_change=False)
+
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            bot.send_message(
+                admin_id,
+                msg_text,
+                parse_mode='HTML',
+                reply_markup=get_persistent_panel_keyboard(panel_url, admin_id=admin_id),
+            )
+        except Exception as e:
+            print(f"Не удалось отправить стартовое уведомление админу {admin_id}: {e}")
+
+
 if __name__ == '__main__':
+    try:
+        init_default_model()
+    except Exception as e:
+        print(f"Ошибка инициализации модели по умолчанию ({DEFAULT_MODEL}): {e}")
     task.init_scheduler(execute_scheduled_task)
-    print(f"AI-Админ запущен. Допущено админов: {len(ADMIN_IDS)}.")
-    bot.polling(none_stop=True)
+    panel_hooks = {
+        "get_bot_info": _panel_get_bot_info,
+        "get_tasks": _panel_get_tasks,
+        "delete_task": _panel_delete_task,
+        "update_task": _panel_update_task,
+        "log_admin_action": log_admin_action,
+    }
+    if TG_TOKEN and ADMIN_IDS:
+        panel_server.start_panel_server_thread(
+            bot_token=TG_TOKEN,
+            admin_ids=ADMIN_IDS,
+            bot_hooks=panel_hooks,
+        )
+        threading.Thread(target=_miniapp_tunnel_watcher, name="miniapp-tunnel-watcher", daemon=True).start()
+    clean_default = CURRENT_MODEL.replace('models/', '') if CURRENT_MODEL else "none"
+    print(f"AI-Админ запущен. Допущено админов: {len(ADMIN_IDS)}. Модель: {clean_default} ({DEFAULT_ROLE}/{DEFAULT_MODE}).")
+    send_startup_notification()
+    while True:
+        try:
+            bot.polling(none_stop=True, timeout=20, long_polling_timeout=20)
+        except (KeyboardInterrupt, SystemExit):
+            break
+        except Exception as e:
+            print(f"[Polling] Ошибка polling, перезапуск через 3с: {type(e).__name__}: {e}")
+            time.sleep(3)
