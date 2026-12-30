@@ -1533,6 +1533,7 @@ class PanelApp:
             env = os.environ.copy()
             env["TERM"] = "xterm-256color"
             env["COLORTERM"] = "truecolor"
+            env.pop("NO_COLOR", None)
             env.setdefault("LANG", "C.UTF-8")
 
             proc = subprocess.Popen(
@@ -1668,13 +1669,15 @@ class PanelApp:
             wrapped = f"{cmd_text}\n__panel_rc=$?\nprintf '\\n{marker}%s\\n' \"$PWD\"\nexit $__panel_rc"
 
             try:
+                cmd_env = {**os.environ, "TERM": "xterm", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
+                cmd_env.pop("NO_COLOR", None)
                 proc = await asyncio.create_subprocess_exec(
                     "/bin/bash", "-c", wrapped,
                     cwd=run_cwd if os.path.isdir(run_cwd) else "/root",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     start_new_session=True,
-                    env={**os.environ, "TERM": "xterm", "LANG": "C.UTF-8"},
+                    env=cmd_env,
                 )
                 active_proc = proc
 
